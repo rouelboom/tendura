@@ -16,7 +16,10 @@ from tendura.training_endurance.client import TrainingEnduranceClient, TrainingE
 
 def schedule_daily_notifications(application: Application) -> None:
     settings: Settings = application.bot_data["settings"]
-    application.job_queue.run_once(_check_coros_authorization, when=0, name="coros-startup")
+    application.job_queue.run_once(
+        _check_coros_authorization, when=0, name="coros-startup",
+        job_kwargs={"misfire_grace_time": None},
+    )
     application.job_queue.run_daily(
         _check_coros_authorization,
         time=settings.notification_time.replace(tzinfo=settings.timezone),

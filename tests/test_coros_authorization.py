@@ -88,11 +88,21 @@ class AuthorizationTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_connect_failure_has_bounded_retries(self):
         self.http.post.side_effect = httpx.ConnectError('secret')
-        with patch('tendura.coros.client.asyncio.sleep', new=AsyncMock()):
+        with patch('tendura.coros.client.asyncio.sleep', new=AsyncMock()), patch('tendura.coros.client.time.time', return_value=1234):
             with self.assertRaises(CorosTemporaryError):
                 await self.client.check_authorization()
         self.assertEqual(3, self.http.post.await_count)
         self.assertNotIn('refresh_pending', self.read())
+        self.assertEqual({'category': 'connection', 'since': 1234}, self.read()['temporary_error'])
+        with patch('tendura.coros.client.asyncio.sleep', new=AsyncMock()), patch('tendura.coros.client.time.time', return_value=5678):
+            with self.assertRaises(CorosTemporaryError):
+                await CorosClient(self.path, client=self.http).check_authorization()
+        self.assertEqual({'category': 'connection', 'since': 1234}, self.read()['temporary_error'])
+        self.assertNotIn('secret', self.path.read_text())
+        self.http.post.side_effect = None
+        self.http.post.return_value = self.response({'access_token': 'new', 'refresh_token': 'rotated', 'expires_in': 1000})
+        await CorosClient(self.path, client=self.http).check_authorization()
+        self.assertNotIn('temporary_error', self.read())
 
     async def test_write_failure_prevents_send_and_failure_after_send_leaves_pending(self):
         original = self.client._save_tokens
@@ -204,9 +214,27 @@ class DurabilityTest(AuthorizationTest):
         with patch.object(self.client, '_save_tokens', side_effect=save):
             with self.assertRaises(CorosLocalError):
                 await self.client.check_authorization()
-        await CorosClient(self.path, client=self.http).check_authorization()
+        restarted = CorosClient(self.path, client=self.http)
+        with patch('tendura.coros.client.os.fsync', side_effect=OSError('disk')):
+            with self.assertRaises(CorosLocalError):
+                await restarted.check_authorization()
+        self.assertEqual(1, self.http.post.await_count)
+        with patch('tendura.coros.client.os.fsync', wraps=os.fsync) as sync:
+            await CorosClient(self.path, client=self.http).check_authorization()
+            sync.assert_called_once()
         self.assertEqual(1, self.http.post.await_count)
         self.assertEqual('rotated', self.read()['refresh_token'])
+
+    async def test_restart_with_pending_blocks_stale_request(self):
+        state = self.read()
+        state.update(generation='new-generation', migration_done=True, expires_at=None,
+                     lifetime=None, refresh_pending={'id': 'operation', 'generation': 'new-generation'})
+        self.client._save_tokens(state)
+        with self.assertRaises(CorosUncertainError):
+            await CorosClient(self.path, client=self.http)._refresh(
+                self.http, {'access_token': 'stale', 'generation': 'old-generation'}
+            )
+        self.http.post.assert_not_awaited()
 
 
 class SchedulingTest(unittest.TestCase):
@@ -224,3 +252,26 @@ class SchedulingTest(unittest.TestCase):
         names = [call.kwargs["name"] for call in queue.run_daily.call_args_list]
         self.assertIn("coros-authorization", names)
         self.assertIn("daily-workouts", names)
+
+
+class SchedulingBehaviorTest(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_check_runs_after_delayed_queue_start(self):
+        from datetime import time, timezone
+        from types import SimpleNamespace
+        from telegram.ext import Application
+
+        app = Application.builder().token('123:dummy').build()
+        client = AsyncMock()
+        app.bot_data.update(settings=SimpleNamespace(notification_time=time(7), timezone=timezone.utc),
+                            coros_client=client)
+        schedule_daily_notifications(app)
+        await asyncio.sleep(1.2)
+        await app.job_queue.start()
+        try:
+            for _ in range(50):
+                if client.check_authorization.await_count:
+                    break
+                await asyncio.sleep(0.01)
+            client.check_authorization.assert_awaited_once()
+        finally:
+            await app.job_queue.stop()

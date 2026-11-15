@@ -166,23 +166,25 @@ class CorosClient:
         self, client: httpx.AsyncClient, tokens: dict[str, Any] | None
     ) -> dict[str, Any]:
         async with self._lock():
+            # После сбоя replace уже виден, но его запись в каталог могла не закрепиться.
+            self._sync_directory()
             current = self._load_tokens()
             if "generation" not in current:
                 current.update(generation=uuid.uuid4().hex, expires_at=None,
                                lifetime=None, migration_done=False)
                 self._save_tokens(current)
-            if tokens is not None and (
-                tokens.get("access_token") != current["access_token"]
-                or (tokens.get("generation") is not None
-                    and tokens.get("generation") != current["generation"])
-            ):
-                return current
             if current.get("refresh_pending"):
                 raise CorosUncertainError("Результат обновления COROS неизвестен")
             if current.get("refresh_error"):
                 category = current["refresh_error"]
                 error_type = CorosAuthorizationError if category == "invalid_grant" else CorosResponseError
                 raise error_type("Обновление COROS невозможно")
+            if tokens is not None and (
+                tokens.get("access_token") != current["access_token"]
+                or (tokens.get("generation") is not None
+                    and tokens.get("generation") != current["generation"])
+            ):
+                return current
             if tokens is None and not self._refresh_due(current):
                 return current
 
@@ -199,6 +201,8 @@ class CorosClient:
                     )
                 except (httpx.ConnectError, httpx.ConnectTimeout):
                     current.pop("refresh_pending")
+                    if attempt == 2 and "temporary_error" not in current:
+                        current["temporary_error"] = {"category": "connection", "since": time.time()}
                     self._save_tokens(current)
                     if attempt == 2:
                         raise CorosTemporaryError("Не удалось соединиться с COROS") from None
@@ -235,6 +239,7 @@ class CorosClient:
                                lifetime=lifetime, expires_at=started + lifetime if lifetime else None)
                 current.pop("refresh_pending")
                 current.pop("refresh_error", None)
+                current.pop("temporary_error", None)
                 self._save_tokens(current)
                 return current
             raise AssertionError("unreachable")
@@ -276,11 +281,7 @@ class CorosClient:
                 os.fsync(file.fileno())
             os.replace(temporary, self._token_file)
             temporary = None
-            directory = os.open(self._token_file.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            self._sync_directory()
         except OSError:
             raise CorosLocalError("Не удалось безопасно сохранить доступ COROS") from None
         finally:
@@ -289,6 +290,16 @@ class CorosClient:
                     os.unlink(temporary)
                 except FileNotFoundError:
                     pass
+
+    def _sync_directory(self) -> None:
+        try:
+            directory = os.open(self._token_file.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError:
+            raise CorosLocalError("Не удалось синхронизировать каталог COROS") from None
 
 
 def activity_from_records(text: str) -> CorosActivity | None:
