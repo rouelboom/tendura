@@ -61,19 +61,33 @@ class NotificationState:
                 notified != category or sent_at is None or now - sent_at >= 7 * 86400
             )
 
-    def record_mcp(self, category: str, now: float) -> None:
+    @staticmethod
+    def _mcp_table(connection):
+        connection.execute("CREATE TABLE IF NOT EXISTS coros_mcp (id INTEGER PRIMARY KEY, category TEXT, since REAL, generation TEXT)")
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(coros_mcp)")}
+        if "generation" not in columns:
+            connection.execute("ALTER TABLE coros_mcp ADD COLUMN generation TEXT")
+
+    def record_mcp(self, category: str, now: float, generation: str | None = None) -> None:
         with self._connection() as connection:
-            connection.execute("CREATE TABLE IF NOT EXISTS coros_mcp (id INTEGER PRIMARY KEY, category TEXT, since REAL)")
+            connection.execute("BEGIN IMMEDIATE")
+            self._mcp_table(connection)
             connection.execute(
-                "INSERT INTO coros_mcp VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET "
-                "since = CASE WHEN category = excluded.category THEN since ELSE excluded.since END, "
-                "category = excluded.category", (category, now)
+                "INSERT INTO coros_mcp (id, category, since, generation) VALUES (1, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET since = CASE WHEN category = excluded.category "
+                "AND generation IS excluded.generation THEN since ELSE excluded.since END, "
+                "category = excluded.category, generation = excluded.generation", (category, now, generation)
             )
 
-    def mcp_state(self):
+    def mcp_state(self, generation: str | None = None):
         with self._connection() as connection:
-            connection.execute("CREATE TABLE IF NOT EXISTS coros_mcp (id INTEGER PRIMARY KEY, category TEXT, since REAL)")
-            return connection.execute("SELECT category, since FROM coros_mcp WHERE id = 1").fetchone()
+            connection.execute("BEGIN IMMEDIATE")
+            self._mcp_table(connection)
+            if generation is None:
+                return connection.execute("SELECT category, since FROM coros_mcp WHERE id = 1").fetchone()
+            return connection.execute(
+                "SELECT category, since FROM coros_mcp WHERE id = 1 AND generation = ?", (generation,)
+            ).fetchone()
 
     def mark_coros_sent(self, category: str, now: float) -> None:
         with self._connection() as connection:

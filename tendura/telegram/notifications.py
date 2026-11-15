@@ -22,6 +22,9 @@ from tendura.telegram.formatting import format_workouts
 from tendura.training_endurance.client import TrainingEnduranceClient, TrainingEnduranceError
 
 
+COROS_DELIVERY_TIMEOUT = 10
+
+
 def schedule_daily_notifications(application: Application) -> None:
     settings: Settings = application.bot_data["settings"]
     application.job_queue.run_once(
@@ -94,6 +97,16 @@ async def _authorization_category(client: CorosClient) -> str:
 
 
 async def _check_coros_authorization(context: ContextTypes.DEFAULT_TYPE) -> None:
+    deadline = asyncio.timeout(COROS_DELIVERY_TIMEOUT)
+    try:
+        async with deadline:
+            await _deliver_coros_authorization(context)
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+
+
+async def _deliver_coros_authorization(context: ContextTypes.DEFAULT_TYPE) -> None:
     client: CorosClient = context.application.bot_data["coros_client"]
     settings: Settings = context.application.bot_data.get("settings")
     if settings is None or not hasattr(settings, "state_db"):
@@ -103,7 +116,9 @@ async def _check_coros_authorization(context: ContextTypes.DEFAULT_TYPE) -> None
         category = await _authorization_category(client)
         state = NotificationState(settings.state_db)
         now = time.time()
-        mcp = state.mcp_state()
+        mcp = None
+        if category == "healthy":
+            mcp = await client.mcp_state(state) if isinstance(client, CorosClient) else state.mcp_state()
         since = None
         if category == "healthy" and mcp and mcp[0] == "temporary":
             category, since = mcp

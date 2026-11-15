@@ -263,3 +263,214 @@ class CorosCancellationTest(unittest.IsolatedAsyncioTestCase):
             state.record_mcp('healthy', 86500)
             state.record_mcp('temporary', 86600)
             self.assertFalse(state.coros_transition('temporary', 86601, state.mcp_state()[1]))
+
+class CorosGenerationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_late_old_generation_results_cannot_replace_current_result(self):
+        import asyncio
+        import json
+        from datetime import date
+        import httpx
+        from tendura.coros.client import CorosClient
+        from tendura.core.notification_state import NotificationState
+
+        for old_fails in (True, False):
+            with self.subTest(old_fails=old_fails), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                token_file = path / 'tokens.json'
+                def save(generation):
+                    token_file.write_text(json.dumps({'client_id': 'id', 'access_token': generation,
+                                                      'refresh_token': 'r', 'generation': generation}))
+                    token_file.chmod(0o600)
+                save('old')
+                state = NotificationState(path / 'state.db')
+                entered, release = asyncio.Event(), asyncio.Event()
+                async def post(url, *, json, headers):
+                    old = headers['Authorization'] == 'Bearer old'
+                    if old:
+                        entered.set()
+                        await release.wait()
+                    if old == old_fails:
+                        return httpx.Response(503, request=httpx.Request('POST', url))
+                    return httpx.Response(200, json={'result': {'content': [{'text': '[]'}]}}, request=httpx.Request('POST', url))
+                first = CorosClient(token_file, client=SimpleNamespace(post=post), state=state)
+                second = CorosClient(token_file, client=SimpleNamespace(post=post), state=state)
+                async def run(client):
+                    try:
+                        await client.latest_activity(today=date(2026, 1, 1))
+                    except CorosTemporaryError:
+                        pass
+                task = asyncio.create_task(run(first))
+                await entered.wait()
+                save('new')
+                await run(second)
+                release.set()
+                await task
+                self.assertEqual('healthy' if old_fails else 'temporary', state.mcp_state()[0])
+                self.assertEqual(state.mcp_state(), await second.mcp_state())
+
+    async def test_refresh_then_second_request_failure_belongs_to_new_generation(self):
+        import json
+        from datetime import date
+        import httpx
+        from tendura.coros.client import CorosClient, TOKEN_URL
+        from tendura.core.notification_state import NotificationState
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            token_file = path / 'tokens.json'
+            token_file.write_text(json.dumps({'client_id': 'id', 'access_token': 'old', 'refresh_token': 'r'}))
+            token_file.chmod(0o600)
+            state = NotificationState(path / 'state.db')
+            async def post(url, **kwargs):
+                request = httpx.Request('POST', url)
+                if url == TOKEN_URL:
+                    return httpx.Response(200, json={'access_token': 'new', 'refresh_token': 'new-r', 'expires_in': 3600}, request=request)
+                name = kwargs['json']['params']['name']
+                if name == 'querySportRecords':
+                    text = '1. Run — 2026-01-01\nLabelId: 1 | SportType: 1'
+                    return httpx.Response(200, json={'result': {'content': [{'text': text}]}}, request=request)
+                if kwargs['headers']['Authorization'] == 'Bearer old':
+                    return httpx.Response(401, request=request)
+                return httpx.Response(503, request=request)
+            client = CorosClient(token_file, client=SimpleNamespace(post=post), state=state)
+            with self.assertRaises(CorosTemporaryError):
+                await client.latest_activity(today=date(2026, 1, 1))
+            self.assertEqual('temporary', (await client.mcp_state())[0])
+
+
+class CorosDeliveryTimeoutTest(unittest.IsolatedAsyncioTestCase):
+    async def test_job_queue_shutdown_finishes_with_held_lock(self):
+        import asyncio
+        import fcntl
+        import os
+        from telegram.ext import Application
+
+        with tempfile.TemporaryDirectory() as directory:
+            settings = SimpleNamespace(state_db=Path(directory) / 'state.db', allowed_telegram_id=42)
+            fd = os.open(str(settings.state_db) + '.coros-notifications.lock', os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            entered = asyncio.Event()
+            client = SimpleNamespace(check_authorization=AsyncMock())
+            bot = SimpleNamespace(send_message=AsyncMock())
+            context = SimpleNamespace(application=SimpleNamespace(bot_data={'settings': settings, 'coros_client': client}), bot=bot)
+            application = Application.builder().token('123:dummy').build()
+            async def job(_):
+                entered.set()
+                await _check_coros_authorization(context)
+            try:
+                with patch('tendura.telegram.notifications.COROS_DELIVERY_TIMEOUT', 0.15):
+                    await application.job_queue.start()
+                    application.job_queue.run_once(job, 0)
+                    await asyncio.wait_for(entered.wait(), 2)
+                    await asyncio.wait_for(application.job_queue.stop(wait=True), 2)
+                client.check_authorization.assert_not_awaited()
+                bot.send_message.assert_not_awaited()
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+
+    async def test_timeout_in_send_releases_lock_and_does_not_mark_sent(self):
+        import asyncio
+        with tempfile.TemporaryDirectory() as directory:
+            settings = SimpleNamespace(state_db=Path(directory) / 'state.db', allowed_telegram_id=42)
+            client = SimpleNamespace(check_authorization=AsyncMock(side_effect=CorosAuthorizationError('error')))
+            async def blocked(**kwargs):
+                await asyncio.Event().wait()
+            bot = SimpleNamespace(send_message=AsyncMock(side_effect=blocked))
+            context = SimpleNamespace(application=SimpleNamespace(bot_data={'settings': settings, 'coros_client': client}), bot=bot)
+            with patch('tendura.telegram.notifications.COROS_DELIVERY_TIMEOUT', 0.1):
+                await _check_coros_authorization(context)
+            bot.send_message.side_effect = None
+            await asyncio.wait_for(_check_coros_authorization(context), 2)
+            await _check_coros_authorization(context)
+            self.assertEqual(2, bot.send_message.await_count)
+
+
+def _stale_mcp_process(directory, entered, release, result):
+    import asyncio
+    from datetime import date
+    import httpx
+    from tendura.coros.client import CorosClient
+    from tendura.core.notification_state import NotificationState
+
+    async def run():
+        path = Path(directory)
+        async def post(url, **kwargs):
+            entered.set()
+            await asyncio.to_thread(release.wait)
+            return httpx.Response(503, request=httpx.Request('POST', url))
+        client = CorosClient(path / 'tokens.json', client=SimpleNamespace(post=post), state=NotificationState(path / 'state.db'))
+        try:
+            await client.latest_activity(today=date(2026, 1, 1))
+        except CorosTemporaryError:
+            result.put('done')
+    asyncio.run(run())
+
+
+class CorosGenerationProcessTest(unittest.IsolatedAsyncioTestCase):
+    async def test_other_process_cannot_publish_old_generation_after_oauth(self):
+        import asyncio
+        import json
+        import multiprocessing
+        from datetime import date
+        import httpx
+        from tendura.coros.client import CorosClient
+        from tendura.core.notification_state import NotificationState
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            token_file = path / 'tokens.json'
+            old = {'client_id': 'id', 'access_token': 'old', 'refresh_token': 'r', 'generation': 'old'}
+            token_file.write_text(json.dumps(old))
+            token_file.chmod(0o600)
+            ctx = multiprocessing.get_context('spawn')
+            entered, release, result = ctx.Event(), ctx.Event(), ctx.Queue()
+            process = ctx.Process(target=_stale_mcp_process, args=(directory, entered, release, result))
+            process.start()
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                state = NotificationState(path / 'state.db')
+                response = httpx.Response(200, json={'result': {'content': [{'text': '[]'}]}}, request=httpx.Request('POST', 'https://example.org'))
+                client = CorosClient(token_file, client=SimpleNamespace(post=AsyncMock(return_value=response)), state=state)
+                async with client._lock():
+                    client._save_tokens({**old, 'generation': 'new', 'access_token': 'new'})
+                await client.latest_activity(today=date(2026, 1, 1))
+                release.set()
+                self.assertEqual('done', await asyncio.to_thread(result.get, True, 5))
+                await asyncio.to_thread(process.join, 5)
+                self.assertEqual(0, process.exitcode)
+                self.assertEqual('healthy', (await client.mcp_state())[0])
+            finally:
+                release.set()
+                if process.is_alive():
+                    process.terminate()
+                    await asyncio.to_thread(process.join, 5)
+
+    async def test_old_database_and_legacy_token_are_migrated(self):
+        import json
+        import sqlite3
+        from datetime import date
+        import httpx
+        from tendura.coros.client import CorosClient
+        from tendura.core.notification_state import NotificationState
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            token_file = path / 'tokens.json'
+            token_file.write_text(json.dumps({'client_id': 'id', 'access_token': 'a', 'refresh_token': 'r'}))
+            token_file.chmod(0o600)
+            db = path / 'state.db'
+            connection = sqlite3.connect(db)
+            try:
+                with connection:
+                    connection.execute('CREATE TABLE coros_mcp (id INTEGER PRIMARY KEY, category TEXT, since REAL)')
+                    connection.execute("INSERT INTO coros_mcp VALUES (1, 'temporary', 1)")
+            finally:
+                connection.close()
+            state = NotificationState(db)
+            response = httpx.Response(503, request=httpx.Request('POST', 'https://example.org'))
+            client = CorosClient(token_file, client=SimpleNamespace(post=AsyncMock(return_value=response)), state=state)
+            with self.assertRaises(CorosTemporaryError):
+                await client.latest_activity(today=date(2026, 1, 1))
+            self.assertEqual('temporary', (await client.mcp_state())[0])
+            self.assertNotEqual(1, state.mcp_state()[1])

@@ -12,6 +12,7 @@ import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 import re
 import sqlite3
 from collections.abc import Mapping
@@ -26,6 +27,8 @@ import httpx
 MCP_URL = "https://mcpeu.coros.com/mcp"
 TOKEN_URL = "https://mcpeu.coros.com/oauth2/token"
 PROTOCOL_VERSION = "2025-06-18"
+
+_mcp_tokens: ContextVar = ContextVar("coros_mcp_tokens", default=None)
 
 
 class CorosError(RuntimeError):
@@ -74,20 +77,49 @@ class CorosClient:
         self._temp_prefix = ".coros-" + hashlib.sha256(os.fsencode(token_file.name)).hexdigest()[:16] + "-"
 
     async def latest_activity(self, *, today: date) -> CorosActivity | None:
+        observation = []
+        context = _mcp_tokens.set(observation)
         try:
-            result = await self._latest_activity(today=today)
-        except CorosTemporaryError:
-            self._record_mcp("temporary")
-            raise
-        self._record_mcp("healthy")
-        return result
-
-    def _record_mcp(self, category: str) -> None:
-        if self._state is not None:
             try:
+                result = await self._latest_activity(today=today)
+            except CorosTemporaryError:
+                await self._record_mcp("temporary", observation)
+                raise
+            await self._record_mcp("healthy", observation)
+            return result
+        finally:
+            _mcp_tokens.reset(context)
+
+    @staticmethod
+    def _generation(tokens: Mapping[str, Any]) -> str:
+        if tokens.get("generation"):
+            return tokens["generation"]
+        return "legacy:" + hashlib.sha256(
+            (tokens["client_id"] + "\0" + tokens["access_token"] + "\0" + tokens["refresh_token"]).encode()
+        ).hexdigest()
+
+    async def _record_mcp(self, category: str, observation: list) -> None:
+        if self._state is None:
+            return
+        try:
+            if not observation:
                 self._state.record_mcp(category, time.time())
+                return
+            async with self._lock():
+                current = self._load_tokens()
+                used = observation[-1]
+                if self._generation(used) == self._generation(current):
+                    self._state.record_mcp(category, time.time(), self._generation(current))
+        except (sqlite3.Error, OSError) as error:
+            raise CorosLocalError("Не удалось сохранить локальное состояние COROS") from error
+
+    async def mcp_state(self, state=None):
+        async with self._lock():
+            generation = self._generation(self._load_tokens())
+            try:
+                return (state or self._state).mcp_state(generation)
             except (sqlite3.Error, OSError) as error:
-                raise CorosLocalError("Не удалось сохранить локальное состояние COROS") from error
+                raise CorosLocalError("Не удалось прочитать локальное состояние COROS") from error
 
     async def _latest_activity(self, *, today: date) -> CorosActivity | None:
         records = await self._call_tool(
@@ -128,10 +160,22 @@ class CorosClient:
 
     async def _post_mcp(self, client, payload):
         tokens = self._load_tokens()
+        if "generation" not in tokens:
+            async with self._lock():
+                tokens = self._load_tokens()
+                if "generation" not in tokens:
+                    tokens.update(generation=uuid.uuid4().hex, expires_at=None,
+                                  lifetime=None, migration_done=False)
+                    self._save_tokens(tokens)
+        observation = _mcp_tokens.get()
+        if observation is not None:
+            observation.append(tokens)
         try:
             response = await client.post(MCP_URL, json=payload, headers=_headers(tokens))
             if response.status_code == 401:
                 tokens = await self._refresh(client, tokens)
+                if observation is not None:
+                    observation.append(tokens)
                 response = await client.post(MCP_URL, json=payload, headers=_headers(tokens))
         except httpx.RequestError:
             raise CorosTemporaryError("COROS недоступен") from None
