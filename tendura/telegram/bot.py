@@ -17,6 +17,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -36,6 +37,7 @@ from tendura.coros.client import (
     CorosAuthorizationError, CorosClient, CorosError, CorosLocalError,
     CorosResponseError, CorosTemporaryError, CorosUncertainError,
 )
+from tendura.coros.oauth import CallbackServer, CorosOAuth
 from tendura.core.feedback import (
     EXERTION_OPTIONS,
     FEELING_OPTIONS,
@@ -121,6 +123,11 @@ def build_application(settings: Settings) -> Application:
         client, user_id=settings.training_endurance_user_id or ""
     )
     application.bot_data["coros_client"] = CorosClient(settings.coros_oauth_file)
+    if settings.coros_redirect_uri:
+        oauth = CorosOAuth(application.bot_data["coros_client"], settings.coros_redirect_uri)
+        application.bot_data["coros_oauth"] = oauth
+        application.bot_data["coros_callback"] = CallbackServer(oauth, settings.coros_callback_port)
+        application.post_shutdown = _shutdown_callback
     application.add_handler(CommandHandler(("start", "menu"), _show_menu))
     application.add_handler(
         MessageHandler(
@@ -135,6 +142,8 @@ def build_application(settings: Settings) -> Application:
         CallbackQueryHandler(_feedback_callback, pattern=r"^feedback:")
     )
     application.add_handler(CommandHandler(("comment_coros", "cc"), _comment_coros))
+    application.add_handler(CommandHandler("coros_connect", _coros_connect))
+    application.add_handler(CommandHandler("coros_cancel", _coros_cancel))
     application.add_handler(
         MessageHandler(filters.Regex(r"^/comment-coros(?:@\w+)?\s*$"), _comment_coros)
     )
@@ -153,7 +162,63 @@ def build_application(settings: Settings) -> Application:
 
 
 async def _set_commands(application: Application) -> None:
+    server = application.bot_data.get("coros_callback")
+    if server:
+        await server.start()
     await application.bot.set_my_commands(BOT_COMMANDS)
+
+
+async def _shutdown_callback(application: Application) -> None:
+    await application.bot_data["coros_callback"].close()
+
+
+async def _coros_private(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    user, chat, message = update.effective_user, update.effective_chat, update.effective_message
+    owner = context.application.bot_data["settings"].allowed_telegram_id
+    if not user or not chat or not message or user.id != owner:
+        return False
+    if chat.type != "private" or chat.id != owner:
+        await message.reply_text("Откройте личный чат с ботом для переподключения COROS.")
+        return False
+    return True
+
+
+async def _coros_connect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _coros_private(update, context):
+        return
+    oauth = context.application.bot_data.get("coros_oauth")
+    if oauth is None:
+        await update.effective_message.reply_text("Переподключение COROS пока не настроено.")
+        return
+    try:
+        link = await oauth.start()
+    except CorosError:
+        await update.effective_message.reply_text("Не удалось начать переподключение COROS.")
+        return
+    try:
+        await update.effective_message.reply_text(
+            "Откройте одноразовую ссылку для входа в COROS (10 минут). "
+            "Не пересылайте её. Отмена: /coros_cancel\n" + link,
+            disable_web_page_preview=True,
+        )
+    except TelegramError:
+        try:
+            await oauth.cancel()
+        except CorosError:
+            pass
+
+
+async def _coros_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _coros_private(update, context):
+        return
+    oauth = context.application.bot_data.get("coros_oauth")
+    try:
+        if oauth:
+            await oauth.cancel()
+    except CorosError:
+        await update.effective_message.reply_text("Не удалось отменить переподключение COROS.")
+        return
+    await update.effective_message.reply_text("Переподключение отменено. Ранее отправленный запрос COROS мог быть обработан.")
 
 
 async def _show_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

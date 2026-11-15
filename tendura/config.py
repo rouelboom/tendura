@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import time
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from urllib.parse import urlsplit
 
 
 class ConfigurationError(ValueError):
@@ -27,6 +28,8 @@ class Settings:
     coros_oauth_file: Path
     alice_skill_id: str | None
     allowed_yandex_user_id: str | None
+    coros_redirect_uri: str | None = None
+    coros_callback_port: int | None = None
 
     @classmethod
     def from_environ(cls, environ: dict[str, str] | None = None) -> "Settings":
@@ -48,9 +51,12 @@ class Settings:
             allowed_yandex_user_id=_optional(
                 values, "TENDURA_ALLOWED_YANDEX_USER_ID"
             ),
+            coros_redirect_uri=_optional(values, "TENDURA_COROS_REDIRECT_URI"),
+            coros_callback_port=_optional_int(values, "TENDURA_COROS_CALLBACK_PORT"),
         )
 
     def validate_runtime(self) -> None:
+        self.validate_coros_callback()
         missing = [
             name
             for name, value in (
@@ -66,6 +72,23 @@ class Settings:
             raise ConfigurationError(
                 "Нужен TENDURA_TRAINING_ENDURANCE_SESSION или TENDURA_TRAINING_ENDURANCE_COOKIE"
             )
+
+    def validate_coros_callback(self) -> None:
+        if self.coros_redirect_uri is None and self.coros_callback_port is None:
+            return
+        try:
+            uri = urlsplit(self.coros_redirect_uri or "")
+            valid = (uri.scheme == "https" and bool(uri.hostname) and uri.username is None
+                     and uri.password is None and uri.port != 0 and uri.path.startswith("/")
+                     and uri.path != "/" and not uri.path.startswith("//") and uri.path.isascii()
+                     and not any(c in self.coros_redirect_uri for c in "?#\\")
+                     and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in self.coros_redirect_uri or "")
+                     and self.coros_callback_port is not None
+                     and 1 <= self.coros_callback_port <= 65535)
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ConfigurationError("Некорректная конфигурация callback COROS")
 
     def validate_alice(self) -> None:
         missing = [

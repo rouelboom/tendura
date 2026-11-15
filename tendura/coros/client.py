@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -68,6 +69,7 @@ class CorosClient:
     ) -> None:
         self._token_file = token_file
         self._client = client
+        self._temp_prefix = ".coros-" + hashlib.sha256(os.fsencode(token_file.name)).hexdigest()[:16] + "-"
 
     async def latest_activity(self, *, today: date) -> CorosActivity | None:
         records = await self._call_tool(
@@ -156,6 +158,15 @@ class CorosClient:
                     if time.monotonic() >= deadline:
                         raise CorosTemporaryError("Блокировка COROS недоступна") from None
                     await asyncio.sleep(0.05)
+            # После аварийного завершения могут остаться файлы незаконченной записи.
+            try:
+                stale = list(self._token_file.parent.glob(self._temp_prefix + "*"))
+                for path in stale:
+                    path.unlink()
+                if stale:
+                    self._sync_directory()
+            except OSError:
+                raise CorosLocalError("Не удалось очистить временные файлы COROS") from None
             yield
         finally:
             if acquired:
@@ -274,7 +285,7 @@ class CorosClient:
     def _save_tokens(self, tokens: Mapping[str, Any]) -> None:
         temporary = None
         try:
-            fd, temporary = tempfile.mkstemp(prefix=".coros-", dir=self._token_file.parent)
+            fd, temporary = tempfile.mkstemp(prefix=self._temp_prefix, dir=self._token_file.parent)
             with os.fdopen(fd, "w", encoding="utf-8") as file:
                 json.dump(tokens, file)
                 file.flush()
