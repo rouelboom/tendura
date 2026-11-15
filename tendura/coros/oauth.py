@@ -34,6 +34,7 @@ class CorosOAuth:
             current.setdefault("generation", uuid.uuid4().hex)
             verifier = secrets.token_urlsafe(48)
             state = secrets.token_urlsafe(32)
+            current["oauth_result"] = "pending"
             current["oauth_session"] = {
                 "id": uuid.uuid4().hex, "state": state, "verifier": verifier,
                 "expires": self.clock() + SESSION_SECONDS, "used": False,
@@ -52,6 +53,26 @@ class CorosOAuth:
             self.client._sync_directory()
             current = self.client._load_tokens()
             if current.pop("oauth_session", None) is not None:
+                current["oauth_result"] = "cancelled"
+                self.client._save_tokens(current)
+
+    async def status(self) -> str:
+        async with self.client._lock():
+            current = self.client._load_tokens()
+            session = current.get("oauth_session")
+            if isinstance(session, dict) and self.clock() >= session.get("expires", 0):
+                current.pop("oauth_session")
+                current["oauth_result"] = "expired"
+                self.client._save_tokens(current)
+            return current.get("oauth_result", "none")
+
+    async def _failed(self, session_id: str) -> None:
+        async with self.client._lock():
+            current = self.client._load_tokens()
+            session = current.get("oauth_session")
+            if isinstance(session, dict) and session.get("id") == session_id:
+                current.pop("oauth_session")
+                current["oauth_result"] = "expired" if self.clock() >= session.get("expires", 0) else "failed"
                 self.client._save_tokens(current)
 
     async def callback(self, state: str, code: str | None) -> bool:
@@ -67,9 +88,11 @@ class CorosOAuth:
                 return False
             if not code:
                 current.pop("oauth_session")
+                current["oauth_result"] = "cancelled"
                 self.client._save_tokens(current)
                 return False
             session["used"] = True
+            current["oauth_result"] = "processing"
             generation = current.get("generation")
             session_id = session["id"]
             verifier = session.pop("verifier")
@@ -85,13 +108,17 @@ class CorosOAuth:
                 response = await self._exchange(self.http, code, verifier, client_id)
             body = response.json()
         except (httpx.HTTPError, ValueError):
+            await self._failed(session_id)
             return False
         if not 200 <= response.status_code < 300 or not isinstance(body, dict):
+            await self._failed(session_id)
             return False
         if not all(isinstance(body.get(k), str) and body[k] for k in ("access_token", "refresh_token")):
+            await self._failed(session_id)
             return False
         scope = body.get("scope")
         if scope is not None and (not isinstance(scope, str) or frozenset(scope.split()) != SCOPES):
+            await self._failed(session_id)
             return False
         lifetime = body.get("expires_in")
         if isinstance(lifetime, bool) or not isinstance(lifetime, (int, float)) or not math.isfinite(lifetime) or lifetime <= 0:
@@ -103,7 +130,12 @@ class CorosOAuth:
             if (not isinstance(session, dict) or session.get("id") != session_id
                     or not session.get("used") or self.clock() >= session.get("expires", 0)
                     or current.get("generation") != generation or current["client_id"] != client_id):
+                if isinstance(session, dict) and session.get("id") == session_id:
+                    current.pop("oauth_session")
+                    current["oauth_result"] = "expired" if self.clock() >= session.get("expires", 0) else "failed"
+                    self.client._save_tokens(current)
                 return False
+            current["oauth_result"] = "success"
             current.update(access_token=body["access_token"], refresh_token=body["refresh_token"],
                            generation=uuid.uuid4().hex, migration_done=True, lifetime=lifetime,
                            expires_at=started + lifetime if lifetime else None)
@@ -161,7 +193,7 @@ class CallbackServer:
             # Ни результат обмена, ни параметры запроса не отражаются в ответе.
             headers = b"Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n"
             if result_page:
-                body = "Обработка завершена. Вернитесь в Telegram и проверьте доступ к COROS. При ошибке начните вход заново.".encode()
+                body = "Обработка завершена. Вернитесь в личный чат Telegram и отправьте /coros_status, чтобы узнать результат.".encode()
                 writer.write(b"HTTP/1.1 200 OK\r\n" + headers + b"Content-Type: text/plain; charset=utf-8\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
             else:
                 writer.write(b"HTTP/1.1 303 See Other\r\n" + headers + b"Location: " + (self.path + "/result").encode("ascii") + b"\r\nContent-Length: 0\r\n\r\n")

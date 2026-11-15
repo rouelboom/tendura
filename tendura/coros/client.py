@@ -65,10 +65,11 @@ class CorosActivity:
 
 class CorosClient:
     def __init__(
-        self, token_file: Path, *, client: httpx.AsyncClient | None = None
+        self, token_file: Path, *, client: httpx.AsyncClient | None = None, state=None
     ) -> None:
         self._token_file = token_file
         self._client = client
+        self._state = state
         self._temp_prefix = ".coros-" + hashlib.sha256(os.fsencode(token_file.name)).hexdigest()[:16] + "-"
 
     async def latest_activity(self, *, today: date) -> CorosActivity | None:
@@ -111,6 +112,17 @@ class CorosClient:
     async def _post(
         self, client: httpx.AsyncClient, payload: Mapping[str, Any]
     ) -> str:
+        try:
+            result = await self._post_mcp(client, payload)
+        except CorosTemporaryError:
+            if self._state is not None:
+                self._state.record_mcp("temporary", time.time())
+            raise
+        if self._state is not None:
+            self._state.record_mcp("healthy", time.time())
+        return result
+
+    async def _post_mcp(self, client, payload):
         tokens = self._load_tokens()
         try:
             response = await client.post(MCP_URL, json=payload, headers=_headers(tokens))
@@ -119,6 +131,8 @@ class CorosClient:
                 response = await client.post(MCP_URL, json=payload, headers=_headers(tokens))
         except httpx.RequestError:
             raise CorosTemporaryError("COROS недоступен") from None
+        if response.status_code == 429 or response.status_code >= 500:
+            raise CorosTemporaryError("COROS недоступен")
         try:
             response.raise_for_status()
             body = response.json()

@@ -26,7 +26,7 @@ class NotificationState:
                 (day.isoformat(),),
             )
 
-    def coros_transition(self, category: str, now: float) -> bool:
+    def coros_transition(self, category: str, now: float, since: float | None = None) -> bool:
         """Сохранить состояние и определить, нужно ли отправить уведомление."""
         with self._connection() as connection:
             connection.execute(
@@ -38,17 +38,20 @@ class NotificationState:
                 "SELECT category, since, notified, sent_at FROM coros_notifications WHERE id = 1"
             ).fetchone()
             if row is None:
-                row = (category, now, None, None)
+                row = (category, now if since is None else since, None, None)
                 connection.execute(
                     "INSERT INTO coros_notifications VALUES (1, ?, ?, NULL, NULL)",
-                    (category, now),
+                    (category, row[1]),
                 )
             elif row[0] != category:
                 connection.execute(
                     "UPDATE coros_notifications SET category = ?, since = ? WHERE id = 1",
-                    (category, now),
+                    (category, now if since is None else since),
                 )
-                row = (category, now, row[2], row[3])
+                row = (category, now if since is None else since, row[2], row[3])
+            elif category == "temporary" and since is not None and since > row[1]:
+                connection.execute("UPDATE coros_notifications SET since = ? WHERE id = 1", (since,))
+                row = (category, since, row[2], row[3])
             _, since, notified, sent_at = row
             if category == "healthy":
                 return notified in ("authorization", "temporary")
@@ -57,6 +60,20 @@ class NotificationState:
             return category in ("authorization", "temporary") and (
                 notified != category or sent_at is None or now - sent_at >= 7 * 86400
             )
+
+    def record_mcp(self, category: str, now: float) -> None:
+        with self._connection() as connection:
+            connection.execute("CREATE TABLE IF NOT EXISTS coros_mcp (id INTEGER PRIMARY KEY, category TEXT, since REAL)")
+            connection.execute(
+                "INSERT INTO coros_mcp VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                "since = CASE WHEN category = excluded.category THEN since ELSE excluded.since END, "
+                "category = excluded.category", (category, now)
+            )
+
+    def mcp_state(self):
+        with self._connection() as connection:
+            connection.execute("CREATE TABLE IF NOT EXISTS coros_mcp (id INTEGER PRIMARY KEY, category TEXT, since REAL)")
+            return connection.execute("SELECT category, since FROM coros_mcp WHERE id = 1").fetchone()
 
     def mark_coros_sent(self, category: str, now: float) -> None:
         with self._connection() as connection:

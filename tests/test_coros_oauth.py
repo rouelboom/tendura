@@ -160,3 +160,49 @@ class CallbackConfigTest(unittest.TestCase):
             with self.subTest(uri=uri), self.assertRaises(ConfigurationError):
                 Settings.from_environ({'TENDURA_COROS_REDIRECT_URI': uri, 'TENDURA_COROS_CALLBACK_PORT': '8080'}).validate_coros_callback()
         Settings.from_environ({'TENDURA_COROS_REDIRECT_URI': 'https://example.org/cb', 'TENDURA_COROS_CALLBACK_PORT': '8080'}).validate_coros_callback()
+
+
+class OAuthResultTest(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = OAuthTest.asyncSetUp
+    read = OAuthTest.read
+    start = OAuthTest.start
+    async def test_result_survives_restart_and_stale_failure(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def exchange(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            raise httpx.ReadTimeout('sensitive')
+        self.http.post.side_effect = exchange
+        old = await self.start()
+        task = asyncio.create_task(self.oauth.callback(old['state'], 'secret'))
+        await entered.wait()
+        self.assertEqual('processing', await self.oauth.status())
+        new = await self.start()
+        release.set()
+        self.assertFalse(await task)
+        restarted = CorosOAuth(CorosClient(self.path), self.oauth.redirect_uri, http=self.http, clock=lambda: self.now)
+        self.assertEqual('pending', await restarted.status())
+        self.http.post.side_effect = httpx.ReadTimeout('sensitive')
+        self.assertFalse(await restarted.callback(new['state'], 'secret'))
+        self.assertEqual('failed', await self.oauth.status())
+        self.assertNotIn('sensitive', self.path.read_text())
+        self.assertEqual('old', self.read()['access_token'])
+
+    async def test_private_status_success_expiry_and_cancel(self):
+        from tendura.telegram.bot import _coros_status
+        message = SimpleNamespace(reply_text=AsyncMock())
+        context = SimpleNamespace(application=SimpleNamespace(bot_data={'settings': SimpleNamespace(allowed_telegram_id=42), 'coros_oauth': self.oauth}))
+        update = SimpleNamespace(effective_user=SimpleNamespace(id=42), effective_chat=SimpleNamespace(id=42, type='private'), effective_message=message)
+        data = await self.start()
+        self.assertTrue(await self.oauth.callback(data['state'], 'secret'))
+        await _coros_status(update, context)
+        self.assertIn('успешно', message.reply_text.await_args.args[0])
+        await self.start()
+        self.now += 600
+        self.assertEqual('expired', await self.oauth.status())
+        await self.start()
+        await self.oauth.cancel()
+        self.assertEqual('cancelled', await self.oauth.status())
+        update.effective_chat.type = 'group'
+        await _coros_status(update, context)
+        self.assertNotIn('отменено', message.reply_text.await_args.args[0])

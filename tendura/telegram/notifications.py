@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import os
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime
 
 from telegram.constants import ParseMode
@@ -58,6 +61,26 @@ async def _send_daily_notification(context: ContextTypes.DEFAULT_TYPE) -> None:
     state.mark_sent(now.date())
 
 
+@asynccontextmanager
+async def _coros_delivery_lock(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path) + ".coros-notifications.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                await asyncio.sleep(0.05)
+        yield
+    finally:
+        if acquired:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
 async def _check_coros_authorization(context: ContextTypes.DEFAULT_TYPE) -> None:
     client: CorosClient = context.application.bot_data["coros_client"]
     try:
@@ -72,11 +95,14 @@ async def _check_coros_authorization(context: ContextTypes.DEFAULT_TYPE) -> None
     settings: Settings = context.application.bot_data.get("settings")
     if settings is None or not hasattr(settings, "state_db"):
         return
-    lock = context.application.bot_data.setdefault("coros_notification_lock", asyncio.Lock())
-    async with lock:
+    async with _coros_delivery_lock(settings.state_db):
         state = NotificationState(settings.state_db)
         now = time.time()
-        if not state.coros_transition(category, now):
+        mcp = state.mcp_state()
+        since = None
+        if category == "healthy" and mcp and mcp[0] == "temporary":
+            category, since = mcp
+        if not state.coros_transition(category, now, since):
             return
         messages = {
             "authorization": "COROS требует внимания: необходимо повторно войти или проверить состояние авторизации.",

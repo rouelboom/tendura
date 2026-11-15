@@ -45,6 +45,7 @@ from tendura.core.feedback import (
     option_by_display_value,
 )
 from tendura.core.models import Workout
+from tendura.core.notification_state import NotificationState
 from tendura.telegram.formatting import format_workouts
 from tendura.telegram.notifications import schedule_daily_notifications
 from tendura.telegram.polling import PollingRequest
@@ -122,7 +123,7 @@ def build_application(settings: Settings) -> Application:
     application.bot_data["get_workouts"] = GetWorkouts(
         client, user_id=settings.training_endurance_user_id or ""
     )
-    application.bot_data["coros_client"] = CorosClient(settings.coros_oauth_file)
+    application.bot_data["coros_client"] = CorosClient(settings.coros_oauth_file, state=NotificationState(settings.state_db))
     if settings.coros_redirect_uri:
         oauth = CorosOAuth(application.bot_data["coros_client"], settings.coros_redirect_uri)
         application.bot_data["coros_oauth"] = oauth
@@ -144,6 +145,7 @@ def build_application(settings: Settings) -> Application:
     application.add_handler(CommandHandler(("comment_coros", "cc"), _comment_coros))
     application.add_handler(CommandHandler("coros_connect", _coros_connect))
     application.add_handler(CommandHandler("coros_cancel", _coros_cancel))
+    application.add_handler(CommandHandler("coros_status", _coros_status))
     application.add_handler(
         MessageHandler(filters.Regex(r"^/comment-coros(?:@\w+)?\s*$"), _comment_coros)
     )
@@ -198,7 +200,7 @@ async def _coros_connect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     try:
         await update.effective_message.reply_text(
             "Откройте одноразовую ссылку для входа в COROS (10 минут). "
-            "Не пересылайте её. Отмена: /coros_cancel\n" + link,
+            "Не пересылайте её. Результат: /coros_status, отмена: /coros_cancel\n" + link,
             disable_web_page_preview=True,
         )
     except TelegramError:
@@ -206,6 +208,30 @@ async def _coros_connect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await oauth.cancel()
         except CorosError:
             pass
+
+
+async def _coros_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _coros_private(update, context):
+        return
+    oauth = context.application.bot_data.get("coros_oauth")
+    if oauth is None:
+        await update.effective_message.reply_text("Переподключение COROS пока не настроено.")
+        return
+    try:
+        status = await oauth.status()
+    except CorosError:
+        await update.effective_message.reply_text("Не удалось прочитать результат переподключения COROS.")
+        return
+    messages = {
+        "pending": "Переподключение COROS ожидает завершения.",
+        "processing": "Результат обмена COROS пока неизвестен. При необходимости начните вход заново.",
+        "success": "Переподключение COROS успешно: новый доступ сохранён.",
+        "failed": "Переподключение COROS не удалось. Доступ этим переподключением не переключён; начните вход заново.",
+        "cancelled": "Переподключение COROS отменено. Доступ этим переподключением не переключён.",
+        "expired": "Срок переподключения COROS истёк. Начните вход заново.",
+        "none": "Переподключение COROS ещё не начиналось.",
+    }
+    await update.effective_message.reply_text(messages[status])
 
 
 async def _coros_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
