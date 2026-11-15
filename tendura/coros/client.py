@@ -99,12 +99,9 @@ class CorosClient:
         ).hexdigest()
 
     async def _record_mcp(self, category: str, observation: list) -> None:
-        if self._state is None:
+        if self._state is None or not observation:
             return
         try:
-            if not observation:
-                self._state.record_mcp(category, time.time())
-                return
             async with self._lock():
                 current = self._load_tokens()
                 used = observation[-1]
