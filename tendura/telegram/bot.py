@@ -32,7 +32,10 @@ from tendura.application.workouts import (
     dates_for_period,
 )
 from tendura.config import Settings
-from tendura.coros.client import CorosClient, CorosError
+from tendura.coros.client import (
+    CorosAuthorizationError, CorosClient, CorosError, CorosLocalError,
+    CorosResponseError, CorosTemporaryError, CorosUncertainError,
+)
 from tendura.core.feedback import (
     EXERTION_OPTIONS,
     FEELING_OPTIONS,
@@ -404,10 +407,20 @@ async def _comment_coros(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     today = datetime.now(settings.timezone).date()
     try:
         activity = await client.latest_activity(today=today)
-    except CorosError:
-        await message.reply_text(
-            "Не удалось получить отчёт из COROS. Повторите позже или переподключите COROS."
-        )
+    except CorosError as error:
+        if isinstance(error, CorosAuthorizationError):
+            explanation = "COROS отклонил авторизацию; требуется повторный вход."
+        elif isinstance(error, CorosUncertainError):
+            explanation = "Результат обновления COROS неизвестен; требуется проверить доступ и повторно войти."
+        elif isinstance(error, CorosTemporaryError):
+            explanation = "COROS временно недоступен. Повторите позже."
+        elif isinstance(error, CorosLocalError):
+            explanation = "Не удалось прочитать или сохранить локальную авторизацию COROS."
+        elif isinstance(error, CorosResponseError):
+            explanation = "COROS вернул несовместимый ответ авторизации; проверьте конфигурацию."
+        else:
+            explanation = "Не удалось получить отчёт из COROS. Повторите позже."
+        await message.reply_text(explanation)
         return
     if activity is None:
         await message.reply_text("За последние 24 часа тренировок COROS не найдено.")

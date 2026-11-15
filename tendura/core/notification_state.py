@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
@@ -25,10 +26,54 @@ class NotificationState:
                 (day.isoformat(),),
             )
 
-    def _connection(self) -> sqlite3.Connection:
+    def coros_transition(self, category: str, now: float) -> bool:
+        """Сохранить состояние и определить, нужно ли отправить уведомление."""
+        with self._connection() as connection:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS coros_notifications "
+                "(id INTEGER PRIMARY KEY CHECK(id = 1), category TEXT NOT NULL, "
+                "since REAL NOT NULL, notified TEXT, sent_at REAL)"
+            )
+            row = connection.execute(
+                "SELECT category, since, notified, sent_at FROM coros_notifications WHERE id = 1"
+            ).fetchone()
+            if row is None:
+                row = (category, now, None, None)
+                connection.execute(
+                    "INSERT INTO coros_notifications VALUES (1, ?, ?, NULL, NULL)",
+                    (category, now),
+                )
+            elif row[0] != category:
+                connection.execute(
+                    "UPDATE coros_notifications SET category = ?, since = ? WHERE id = 1",
+                    (category, now),
+                )
+                row = (category, now, row[2], row[3])
+            _, since, notified, sent_at = row
+            if category == "healthy":
+                return notified in ("authorization", "temporary")
+            if category == "temporary" and now - since < 86400:
+                return False
+            return category in ("authorization", "temporary") and (
+                notified != category or sent_at is None or now - sent_at >= 7 * 86400
+            )
+
+    def mark_coros_sent(self, category: str, now: float) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                "UPDATE coros_notifications SET notified = ?, sent_at = ? "
+                "WHERE id = 1 AND category = ?", (category, now, category)
+            )
+
+    @contextmanager
+    def _connection(self):
         self._path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self._path)
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS daily_notifications (day TEXT PRIMARY KEY)"
-        )
-        return connection
+        try:
+            with connection:
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS daily_notifications (day TEXT PRIMARY KEY)"
+                )
+                yield connection
+        finally:
+            connection.close()

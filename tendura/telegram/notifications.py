@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from datetime import datetime
 
 from telegram.constants import ParseMode
 from telegram.ext import Application, ContextTypes
 
 from tendura.config import Settings
-from tendura.coros.client import CorosClient, CorosError
+from tendura.coros.client import (
+    CorosAuthorizationError, CorosClient, CorosError, CorosTemporaryError,
+    CorosUncertainError,
+)
 from tendura.core.notification_state import NotificationState
 from tendura.telegram.formatting import format_workouts
 from tendura.training_endurance.client import TrainingEnduranceClient, TrainingEnduranceError
@@ -57,5 +62,26 @@ async def _check_coros_authorization(context: ContextTypes.DEFAULT_TYPE) -> None
     client: CorosClient = context.application.bot_data["coros_client"]
     try:
         await client.check_authorization()
+        category = "healthy"
+    except (CorosAuthorizationError, CorosUncertainError):
+        category = "authorization"
+    except CorosTemporaryError:
+        category = "temporary"
     except CorosError:
-        pass
+        category = "other"
+    settings: Settings = context.application.bot_data.get("settings")
+    if settings is None or not hasattr(settings, "state_db"):
+        return
+    lock = context.application.bot_data.setdefault("coros_notification_lock", asyncio.Lock())
+    async with lock:
+        state = NotificationState(settings.state_db)
+        now = time.time()
+        if not state.coros_transition(category, now):
+            return
+        messages = {
+            "authorization": "COROS требует внимания: необходимо повторно войти или проверить состояние авторизации.",
+            "temporary": "COROS длительное время недоступен. Проверьте соединение и повторите позже.",
+            "healthy": "Проверка авторизации COROS снова проходит успешно.",
+        }
+        await context.bot.send_message(chat_id=settings.allowed_telegram_id, text=messages[category])
+        state.mark_coros_sent(category, now)
