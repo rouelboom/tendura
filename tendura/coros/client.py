@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import fcntl
 import json
+import math
+import os
+import tempfile
+import time
+import uuid
+from contextlib import asynccontextmanager
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -20,6 +28,26 @@ PROTOCOL_VERSION = "2025-06-18"
 
 class CorosError(RuntimeError):
     """COROS недоступен или изменил текстовый контракт MCP."""
+
+
+class CorosLocalError(CorosError):
+    """Локальное состояние недоступно или не сохранено."""
+
+
+class CorosAuthorizationError(CorosError):
+    """Требуется новая авторизация."""
+
+
+class CorosTemporaryError(CorosError):
+    """Временная ошибка до отправки запроса."""
+
+
+class CorosUncertainError(CorosError):
+    """Результат обновления неизвестен; повтор небезопасен."""
+
+
+class CorosResponseError(CorosError):
+    """Ответ сервера несовместим с ожидаемым контрактом."""
 
 
 @dataclass(frozen=True)
@@ -82,10 +110,13 @@ class CorosClient:
         self, client: httpx.AsyncClient, payload: Mapping[str, Any]
     ) -> str:
         tokens = self._load_tokens()
-        response = await client.post(MCP_URL, json=payload, headers=_headers(tokens))
-        if response.status_code == 401:
-            tokens = await self._refresh(client, tokens)
+        try:
             response = await client.post(MCP_URL, json=payload, headers=_headers(tokens))
+            if response.status_code == 401:
+                tokens = await self._refresh(client, tokens)
+                response = await client.post(MCP_URL, json=payload, headers=_headers(tokens))
+        except httpx.RequestError:
+            raise CorosTemporaryError("COROS недоступен") from None
         try:
             response.raise_for_status()
             body = response.json()
@@ -100,50 +131,164 @@ class CorosClient:
             raise CorosError("COROS MCP не вернул текст")
         return _decode_text(text)
 
-    async def _refresh(
-        self, client: httpx.AsyncClient, tokens: dict[str, Any]
-    ) -> dict[str, Any]:
-        response = await client.post(
-            TOKEN_URL,
-            data={
-                "grant_type": "refresh_token",
-                "client_id": tokens.get("client_id"),
-                "refresh_token": tokens.get("refresh_token"),
-                "resource": MCP_URL,
-            },
-        )
+    async def check_authorization(self) -> None:
+        if self._client is not None:
+            await self._refresh(self._client, None)
+        else:
+            async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
+                await self._refresh(client, None)
+
+    @asynccontextmanager
+    async def _lock(self):
         try:
-            response.raise_for_status()
-            refreshed = response.json()
-        except (httpx.HTTPError, ValueError) as error:
-            raise CorosError("Нужно повторно подключить COROS") from error
-        if not isinstance(refreshed, Mapping) or not refreshed.get("access_token"):
-            raise CorosError("COROS не обновил доступ")
-        tokens.update(refreshed)
-        self._save_tokens(tokens)
-        return tokens
+            fd = os.open(str(self._token_file) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError:
+            raise CorosLocalError("Не удалось открыть блокировку COROS") from None
+        acquired = False
+        try:
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise CorosTemporaryError("Блокировка COROS недоступна") from None
+                    await asyncio.sleep(0.05)
+            yield
+        finally:
+            if acquired:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    async def _refresh(
+        self, client: httpx.AsyncClient, tokens: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        async with self._lock():
+            current = self._load_tokens()
+            if "generation" not in current:
+                current.update(generation=uuid.uuid4().hex, expires_at=None,
+                               lifetime=None, migration_done=False)
+                self._save_tokens(current)
+            if tokens is not None and (
+                tokens.get("access_token") != current["access_token"]
+                or (tokens.get("generation") is not None
+                    and tokens.get("generation") != current["generation"])
+            ):
+                return current
+            if current.get("refresh_pending"):
+                raise CorosUncertainError("Результат обновления COROS неизвестен")
+            if current.get("refresh_error"):
+                category = current["refresh_error"]
+                error_type = CorosAuthorizationError if category == "invalid_grant" else CorosResponseError
+                raise error_type("Обновление COROS невозможно")
+            if tokens is None and not self._refresh_due(current):
+                return current
+
+            for attempt in range(3):
+                current["refresh_pending"] = {"id": uuid.uuid4().hex,
+                                              "generation": current["generation"]}
+                self._save_tokens(current)
+                started = time.time()
+                try:
+                    response = await client.post(
+                        TOKEN_URL,
+                        data={"grant_type": "refresh_token", "client_id": current["client_id"],
+                              "refresh_token": current["refresh_token"], "resource": MCP_URL},
+                    )
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    current.pop("refresh_pending")
+                    self._save_tokens(current)
+                    if attempt == 2:
+                        raise CorosTemporaryError("Не удалось соединиться с COROS") from None
+                    await asyncio.sleep(0.2 * (attempt + 1))
+                    continue
+                except httpx.RequestError:
+                    raise CorosUncertainError("Результат обновления COROS неизвестен") from None
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = None
+                if not 200 <= response.status_code < 300:
+                    if response.status_code == 400 and isinstance(body, dict) and body.get("error") == "invalid_grant":
+                        current.pop("refresh_pending")
+                        current["refresh_error"] = "invalid_grant"
+                        self._save_tokens(current)
+                        raise CorosAuthorizationError("Требуется повторная авторизация COROS")
+                    if response.status_code == 429 or response.status_code >= 500:
+                        raise CorosUncertainError("Результат обновления COROS неизвестен")
+                    current["refresh_error"] = "response"
+                    # Маркер остаётся: неизвестно, был ли токен заменён.
+                    self._save_tokens(current)
+                    raise CorosResponseError("COROS отклонил обновление")
+                if not isinstance(body, dict) or not all(
+                    isinstance(body.get(key), str) and body[key]
+                    for key in ("access_token", "refresh_token")
+                ):
+                    raise CorosUncertainError("COROS вернул неполный ответ обновления")
+                lifetime = body.get("expires_in")
+                if isinstance(lifetime, bool) or not isinstance(lifetime, (int, float)) or not math.isfinite(lifetime) or lifetime <= 0:
+                    lifetime = None
+                current.update(access_token=body["access_token"], refresh_token=body["refresh_token"],
+                               generation=uuid.uuid4().hex, migration_done=True,
+                               lifetime=lifetime, expires_at=started + lifetime if lifetime else None)
+                current.pop("refresh_pending")
+                current.pop("refresh_error", None)
+                self._save_tokens(current)
+                return current
+            raise AssertionError("unreachable")
+
+    @staticmethod
+    def _refresh_due(tokens: Mapping[str, Any]) -> bool:
+        expiry = tokens.get("expires_at")
+        lifetime = tokens.get("lifetime")
+        if expiry is None:
+            return not tokens.get("migration_done", False)
+        if (isinstance(expiry, bool) or not isinstance(expiry, (int, float))
+                or not math.isfinite(expiry) or isinstance(lifetime, bool)
+                or not isinstance(lifetime, (int, float)) or not math.isfinite(lifetime)
+                or lifetime <= 0):
+            raise CorosLocalError("Некорректный срок авторизации COROS")
+        return time.time() >= expiry - min(7 * 86400, lifetime / 4)
 
     def _load_tokens(self) -> dict[str, Any]:
         try:
             if self._token_file.stat().st_mode & 0o077:
-                raise CorosError("Файл COROS должен иметь права 600")
+                raise CorosLocalError("Файл COROS должен иметь права 600")
             tokens = json.loads(self._token_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as error:
-            raise CorosError("Не найдена безопасная авторизация COROS") from error
+        except (OSError, ValueError):
+            raise CorosLocalError("Не найдена безопасная авторизация COROS") from None
         if not isinstance(tokens, dict) or not all(
-            tokens.get(name) for name in ("client_id", "access_token", "refresh_token")
+            isinstance(tokens.get(name), str) and tokens[name]
+            for name in ("client_id", "access_token", "refresh_token")
         ):
-            raise CorosError("Авторизация COROS неполна")
+            raise CorosLocalError("Авторизация COROS неполна")
         return tokens
 
     def _save_tokens(self, tokens: Mapping[str, Any]) -> None:
-        temporary = self._token_file.with_suffix(self._token_file.suffix + ".tmp")
+        temporary = None
         try:
-            temporary.write_text(json.dumps(tokens), encoding="utf-8")
-            temporary.chmod(0o600)
-            temporary.replace(self._token_file)
-        except OSError as error:
-            raise CorosError("Не удалось безопасно сохранить доступ COROS") from error
+            fd, temporary = tempfile.mkstemp(prefix=".coros-", dir=self._token_file.parent)
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                json.dump(tokens, file)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, self._token_file)
+            temporary = None
+            directory = os.open(self._token_file.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError:
+            raise CorosLocalError("Не удалось безопасно сохранить доступ COROS") from None
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
 
 
 def activity_from_records(text: str) -> CorosActivity | None:
