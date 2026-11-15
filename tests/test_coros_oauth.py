@@ -166,6 +166,27 @@ class OAuthResultTest(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = OAuthTest.asyncSetUp
     read = OAuthTest.read
     start = OAuthTest.start
+    async def test_status_requires_directory_sync_after_callback_replace(self):
+        from tendura.telegram.bot import _coros_status
+        data = await self.start()
+        sync = self.oauth.client._sync_directory
+        def fail_after_replace():
+            if self.read().get('oauth_result') == 'success':
+                raise CorosLocalError('sync failed')
+            sync()
+        message = SimpleNamespace(reply_text=AsyncMock())
+        context = SimpleNamespace(application=SimpleNamespace(bot_data={'settings': SimpleNamespace(allowed_telegram_id=42), 'coros_oauth': self.oauth}))
+        update = SimpleNamespace(effective_user=SimpleNamespace(id=42), effective_chat=SimpleNamespace(id=42, type='private'), effective_message=message)
+        with patch.object(self.oauth.client, '_sync_directory', side_effect=fail_after_replace):
+            with self.assertRaises(CorosLocalError):
+                await self.oauth.callback(data['state'], 'code')
+            self.assertEqual('success', self.read()['oauth_result'])
+            await _coros_status(update, context)
+            self.assertNotIn('успешно', message.reply_text.await_args.args[0])
+            with self.assertRaises(CorosLocalError):
+                await self.oauth.status()
+        self.assertEqual('success', await self.oauth.status())
+
     async def test_result_survives_restart_and_stale_failure(self):
         entered, release = asyncio.Event(), asyncio.Event()
         async def exchange(*args, **kwargs):

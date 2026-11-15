@@ -103,6 +103,72 @@ class CorosProcessTest(unittest.TestCase):
 
 
 class CorosMcpStateTest(unittest.IsolatedAsyncioTestCase):
+    async def test_detail_failures_preserve_outage_until_full_operation_succeeds(self):
+        import asyncio
+        import json
+        from datetime import date
+        import httpx
+        from tendura.coros.client import CorosClient
+        from tendura.core.notification_state import NotificationState
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            tokens = path / 'tokens.json'
+            tokens.write_text(json.dumps({'client_id': 'id', 'access_token': 'a', 'refresh_token': 'r'}))
+            tokens.chmod(0o600)
+            state = NotificationState(path / 'state.db')
+            entered, release = asyncio.Event(), asyncio.Event()
+            detail_ok = False
+            async def post(url, *, json, headers):
+                if json['params']['name'] == 'getActivityDetail':
+                    entered.set()
+                    await release.wait()
+                    if not detail_ok:
+                        return httpx.Response(503, request=httpx.Request('POST', url))
+                    text = 'Workout Note: done'
+                else:
+                    text = '1. Run — 2026-01-01\nLabelId: 1 | SportType: 1'
+                return httpx.Response(200, json={'result': {'content': [{'text': text}]}}, request=httpx.Request('POST', url))
+            client = CorosClient(tokens, client=SimpleNamespace(post=post), state=state)
+            for now in (100, 86500):
+                entered.clear()
+                release.clear()
+                with patch('tendura.coros.client.time.time', return_value=now):
+                    task = asyncio.create_task(client.latest_activity(today=date(2026, 1, 1)))
+                    await entered.wait()
+                    if now > 100:
+                        self.assertEqual(('temporary', 100), state.mcp_state())
+                    release.set()
+                    with self.assertRaises(CorosTemporaryError):
+                        await task
+            self.assertEqual(('temporary', 100), state.mcp_state())
+            self.assertTrue(state.coros_transition('temporary', 86500, state.mcp_state()[1]))
+            detail_ok = True
+            await client.latest_activity(today=date(2026, 1, 1))
+            self.assertEqual('healthy', state.mcp_state()[0])
+
+    async def test_sqlite_failure_reports_local_error_for_success_and_mcp_failure(self):
+        import sqlite3
+        from datetime import date, timezone
+        from tendura.coros.client import CorosClient, CorosLocalError
+
+        state = SimpleNamespace(record_mcp=unittest.mock.Mock(side_effect=sqlite3.OperationalError('disk full')))
+        client = CorosClient(Path('unused'), state=state)
+        settings = SimpleNamespace(allowed_telegram_id=42, timezone=timezone.utc)
+        message = SimpleNamespace(reply_text=AsyncMock())
+        context = SimpleNamespace(application=SimpleNamespace(bot_data={'settings': settings, 'coros_client': client}), user_data={})
+        update = SimpleNamespace(effective_user=SimpleNamespace(id=42), effective_message=message)
+        for failure in (None, CorosTemporaryError('network failure')):
+            client._latest_activity = AsyncMock(side_effect=failure, return_value=None)
+            with self.assertRaises(CorosLocalError) as raised:
+                await client.latest_activity(today=date(2026, 1, 1))
+            self.assertIsInstance(raised.exception.__cause__, sqlite3.OperationalError)
+            if failure:
+                self.assertIs(raised.exception.__cause__.__context__, failure)
+            await _comment_coros(update, context)
+            self.assertIn('локальное состояние COROS', message.reply_text.await_args.args[0])
+            self.assertNotIn('disk full', message.reply_text.await_args.args[0])
+
     async def test_real_mcp_failure_persists_until_actual_success(self):
         import json
         from datetime import date
@@ -142,6 +208,29 @@ class CorosMcpStateTest(unittest.IsolatedAsyncioTestCase):
 
 
 class CorosCancellationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_observation_and_delivery_are_serialized(self):
+        import asyncio
+        with tempfile.TemporaryDirectory() as directory:
+            settings = SimpleNamespace(state_db=Path(directory) / 'state.db', allowed_telegram_id=42)
+            entered, release = asyncio.Event(), asyncio.Event()
+            async def healthy():
+                entered.set()
+                await release.wait()
+            first = SimpleNamespace(check_authorization=AsyncMock(side_effect=healthy))
+            second = SimpleNamespace(check_authorization=AsyncMock(side_effect=CorosAuthorizationError('error')))
+            bot = SimpleNamespace(send_message=AsyncMock())
+            def context(client):
+                return SimpleNamespace(application=SimpleNamespace(bot_data={'settings': settings, 'coros_client': client}), bot=bot)
+            task_a = asyncio.create_task(_check_coros_authorization(context(first)))
+            await entered.wait()
+            task_b = asyncio.create_task(_check_coros_authorization(context(second)))
+            await asyncio.sleep(0.1)
+            second.check_authorization.assert_not_awaited()
+            release.set()
+            await asyncio.gather(task_a, task_b)
+            self.assertEqual(1, bot.send_message.await_count)
+            self.assertIn('требует внимания', bot.send_message.await_args.kwargs['text'])
+
     async def test_cancelled_send_releases_lock_and_retries(self):
         import asyncio
         with tempfile.TemporaryDirectory() as directory:

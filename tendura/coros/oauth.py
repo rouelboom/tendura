@@ -58,6 +58,7 @@ class CorosOAuth:
 
     async def status(self) -> str:
         async with self.client._lock():
+            self.client._sync_directory()
             current = self.client._load_tokens()
             session = current.get("oauth_session")
             if isinstance(session, dict) and self.clock() >= session.get("expires", 0):

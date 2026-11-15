@@ -81,21 +81,26 @@ async def _coros_delivery_lock(path):
         os.close(fd)
 
 
-async def _check_coros_authorization(context: ContextTypes.DEFAULT_TYPE) -> None:
-    client: CorosClient = context.application.bot_data["coros_client"]
+async def _authorization_category(client: CorosClient) -> str:
     try:
         await client.check_authorization()
-        category = "healthy"
+        return "healthy"
     except (CorosAuthorizationError, CorosUncertainError):
-        category = "authorization"
+        return "authorization"
     except CorosTemporaryError:
-        category = "temporary"
+        return "temporary"
     except CorosError:
-        category = "other"
+        return "other"
+
+
+async def _check_coros_authorization(context: ContextTypes.DEFAULT_TYPE) -> None:
+    client: CorosClient = context.application.bot_data["coros_client"]
     settings: Settings = context.application.bot_data.get("settings")
     if settings is None or not hasattr(settings, "state_db"):
+        await _authorization_category(client)
         return
     async with _coros_delivery_lock(settings.state_db):
+        category = await _authorization_category(client)
         state = NotificationState(settings.state_db)
         now = time.time()
         mcp = state.mcp_state()

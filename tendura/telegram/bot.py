@@ -506,7 +506,7 @@ async def _comment_coros(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         elif isinstance(error, CorosTemporaryError):
             explanation = "COROS временно недоступен. Повторите позже."
         elif isinstance(error, CorosLocalError):
-            explanation = "Не удалось прочитать или сохранить локальную авторизацию COROS."
+            explanation = "Не удалось прочитать или сохранить локальное состояние COROS."
         elif isinstance(error, CorosResponseError):
             explanation = "COROS вернул несовместимый ответ авторизации; проверьте конфигурацию."
         else:

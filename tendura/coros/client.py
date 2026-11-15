@@ -13,6 +13,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 import re
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
@@ -73,6 +74,22 @@ class CorosClient:
         self._temp_prefix = ".coros-" + hashlib.sha256(os.fsencode(token_file.name)).hexdigest()[:16] + "-"
 
     async def latest_activity(self, *, today: date) -> CorosActivity | None:
+        try:
+            result = await self._latest_activity(today=today)
+        except CorosTemporaryError:
+            self._record_mcp("temporary")
+            raise
+        self._record_mcp("healthy")
+        return result
+
+    def _record_mcp(self, category: str) -> None:
+        if self._state is not None:
+            try:
+                self._state.record_mcp(category, time.time())
+            except (sqlite3.Error, OSError) as error:
+                raise CorosLocalError("Не удалось сохранить локальное состояние COROS") from error
+
+    async def _latest_activity(self, *, today: date) -> CorosActivity | None:
         records = await self._call_tool(
             "querySportRecords",
             {
@@ -105,22 +122,9 @@ class CorosClient:
             "params": {"name": name, "arguments": arguments},
         }
         if self._client is not None:
-            return await self._post(self._client, payload)
+            return await self._post_mcp(self._client, payload)
         async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
-            return await self._post(client, payload)
-
-    async def _post(
-        self, client: httpx.AsyncClient, payload: Mapping[str, Any]
-    ) -> str:
-        try:
-            result = await self._post_mcp(client, payload)
-        except CorosTemporaryError:
-            if self._state is not None:
-                self._state.record_mcp("temporary", time.time())
-            raise
-        if self._state is not None:
-            self._state.record_mcp("healthy", time.time())
-        return result
+            return await self._post_mcp(client, payload)
 
     async def _post_mcp(self, client, payload):
         tokens = self._load_tokens()
