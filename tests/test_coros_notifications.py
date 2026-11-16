@@ -39,6 +39,8 @@ class CorosNotificationsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(42, bot.send_message.await_args.kwargs['chat_id'])
                 self.assertNotIn('secret', bot.send_message.await_args.kwargs['text'])
                 client.check_authorization.side_effect = None
+                from tendura.core.notification_state import NotificationState
+                NotificationState(settings.state_db).record_mcp('healthy', 100)
                 await _check_coros_authorization(context())
                 await _check_coros_authorization(context())
                 self.assertEqual(3, bot.send_message.await_count)
@@ -551,4 +553,4 @@ class CorosGenerationProcessTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(CorosTemporaryError):
                 await client.latest_activity(today=date(2026, 1, 1))
             self.assertEqual('temporary', (await client.mcp_state())[0])
-            self.assertNotEqual(1, state.mcp_state()[1])
+            self.assertEqual(('temporary', 1), state.mcp_state())

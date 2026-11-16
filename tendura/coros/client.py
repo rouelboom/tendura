@@ -27,6 +27,8 @@ import httpx
 MCP_URL = "https://mcpeu.coros.com/mcp"
 TOKEN_URL = "https://mcpeu.coros.com/oauth2/token"
 PROTOCOL_VERSION = "2025-06-18"
+# HTTPX ограничивает каждую сетевую фазу отдельно (20 секунд), а не весь обмен.
+COROS_REFRESH_TIMEOUT = 90
 
 _mcp_tokens: ContextVar = ContextVar("coros_mcp_tokens", default=None)
 
@@ -264,11 +266,12 @@ class CorosClient:
                 self._save_tokens(current)
                 started = time.time()
                 try:
-                    response = await client.post(
-                        TOKEN_URL,
-                        data={"grant_type": "refresh_token", "client_id": current["client_id"],
-                              "refresh_token": current["refresh_token"], "resource": MCP_URL},
-                    )
+                    async with asyncio.timeout(COROS_REFRESH_TIMEOUT):
+                        response = await client.post(
+                            TOKEN_URL,
+                            data={"grant_type": "refresh_token", "client_id": current["client_id"],
+                                  "refresh_token": current["refresh_token"], "resource": MCP_URL},
+                        )
                 except (httpx.ConnectError, httpx.ConnectTimeout):
                     current.pop("refresh_pending")
                     if attempt == 2 and "temporary_error" not in current:
@@ -278,7 +281,7 @@ class CorosClient:
                         raise CorosTemporaryError("Не удалось соединиться с COROS") from None
                     await asyncio.sleep(0.2 * (attempt + 1))
                     continue
-                except httpx.RequestError:
+                except (httpx.RequestError, TimeoutError):
                     raise CorosUncertainError("Результат обновления COROS неизвестен") from None
                 try:
                     body = response.json()

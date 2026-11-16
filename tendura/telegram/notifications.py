@@ -6,7 +6,7 @@ import asyncio
 import fcntl
 import os
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 
 from telegram.constants import ParseMode
@@ -97,37 +97,46 @@ async def _authorization_category(client: CorosClient) -> str:
 
 
 async def _check_coros_authorization(context: ContextTypes.DEFAULT_TYPE) -> None:
-    deadline = asyncio.timeout(COROS_DELIVERY_TIMEOUT)
-    try:
-        async with deadline:
-            await _deliver_coros_authorization(context)
-    except TimeoutError:
-        if not deadline.expired():
-            raise
-
-
-async def _deliver_coros_authorization(context: ContextTypes.DEFAULT_TYPE) -> None:
     client: CorosClient = context.application.bot_data["coros_client"]
     settings: Settings = context.application.bot_data.get("settings")
     if settings is None or not hasattr(settings, "state_db"):
         await _authorization_category(client)
         return
-    async with _coros_delivery_lock(settings.state_db):
-        category = await _authorization_category(client)
-        state = NotificationState(settings.state_db)
-        now = time.time()
-        mcp = None
-        if category == "healthy":
-            mcp = await client.mcp_state(state) if isinstance(client, CorosClient) else state.mcp_state()
-        since = None
-        if category == "healthy" and mcp and mcp[0] == "temporary":
-            category, since = mcp
-        if not state.coros_transition(category, now, since):
+    async with AsyncExitStack() as stack:
+        deadline = asyncio.timeout(COROS_DELIVERY_TIMEOUT)
+        try:
+            async with deadline:
+                await stack.enter_async_context(_coros_delivery_lock(settings.state_db))
+        except TimeoutError:
+            if not deadline.expired():
+                raise
             return
-        messages = {
-            "authorization": "COROS требует внимания: необходимо повторно войти или проверить состояние авторизации.",
-            "temporary": "COROS длительное время недоступен. Проверьте соединение и повторите позже.",
-            "healthy": "Проверка авторизации COROS снова проходит успешно.",
-        }
-        await context.bot.send_message(chat_id=settings.allowed_telegram_id, text=messages[category])
-        state.mark_coros_sent(category, now)
+        await _deliver_coros_authorization(context)
+
+
+async def _deliver_coros_authorization(context: ContextTypes.DEFAULT_TYPE) -> None:
+    client: CorosClient = context.application.bot_data["coros_client"]
+    settings: Settings = context.application.bot_data["settings"]
+    category = await _authorization_category(client)
+    state = NotificationState(settings.state_db)
+    now = time.time()
+    since = None
+    if category == "healthy":
+        mcp = await client.mcp_state(state) if isinstance(client, CorosClient) else state.mcp_state()
+        category, since = mcp if mcp else ("unknown", None)
+    if not state.coros_transition(category, now, since):
+        return
+    messages = {
+        "authorization": "COROS требует внимания: необходимо повторно войти или проверить состояние авторизации.",
+        "temporary": "COROS длительное время недоступен. Проверьте соединение и повторите позже.",
+        "healthy": "Проверка авторизации COROS снова проходит успешно.",
+    }
+    deadline = asyncio.timeout(COROS_DELIVERY_TIMEOUT)
+    try:
+        async with deadline:
+            await context.bot.send_message(chat_id=settings.allowed_telegram_id, text=messages[category])
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+        return
+    state.mark_coros_sent(category, now)

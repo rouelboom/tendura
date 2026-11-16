@@ -28,6 +28,8 @@ class NotificationState:
 
     def coros_transition(self, category: str, now: float, since: float | None = None) -> bool:
         """Сохранить состояние и определить, нужно ли отправить уведомление."""
+        if category == "unknown":
+            return False
         with self._connection() as connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS coros_notifications "
@@ -75,7 +77,8 @@ class NotificationState:
             connection.execute(
                 "INSERT INTO coros_mcp (id, category, since, generation) VALUES (1, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET since = CASE WHEN category = excluded.category "
-                "AND generation IS excluded.generation THEN since ELSE excluded.since END, "
+                "AND (category = 'temporary' OR generation IS excluded.generation) "
+                "THEN since ELSE excluded.since END, "
                 "category = excluded.category, generation = excluded.generation", (category, now, generation)
             )
 
@@ -85,9 +88,14 @@ class NotificationState:
             self._mcp_table(connection)
             if generation is None:
                 return connection.execute("SELECT category, since FROM coros_mcp WHERE id = 1").fetchone()
-            return connection.execute(
-                "SELECT category, since FROM coros_mcp WHERE id = 1 AND generation = ?", (generation,)
+            row = connection.execute(
+                "SELECT category, since, generation FROM coros_mcp WHERE id = 1"
             ).fetchone()
+            if row is None:
+                return None
+            if row[0] == "temporary" or row[2] == generation:
+                return row[:2]
+            return ("unknown", row[1])
 
     def mark_coros_sent(self, category: str, now: float) -> None:
         with self._connection() as connection:
