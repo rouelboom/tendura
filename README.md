@@ -248,9 +248,9 @@ refresh token: **не восстанавливайте её поверх тек�
 `package_backup` фактическим путём и проверив совместимость до запуска:
 
 ```bash
-rsync -a --delete "$package_backup/bot/" /opt/tendura/tendura/
-rsync -a --delete "$package_backup/alice/" /opt/tendura-alice/tendura/
-systemctl start tendura.service tendura-alice.service
+rsync -a --delete "$package_backup/bot/" /opt/tendura/tendura/ &&
+rsync -a --delete "$package_backup/alice/" /opt/tendura-alice/tendura/ &&
+systemctl start tendura.service tendura-alice.service &&
 systemctl is-active tendura.service tendura-alice.service
 ```
 
