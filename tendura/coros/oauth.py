@@ -18,6 +18,8 @@ from tendura.coros.client import CorosClient, MCP_URL, TOKEN_URL
 AUTHORIZE_URL = "https://mcpeu.coros.com/oauth2/authorize"
 SCOPES = frozenset({"mcp.tools", "offline_access"})
 SESSION_SECONDS = 600
+OAUTH_EXCHANGE_TIMEOUT = 90
+CALLBACK_CLOSE_TIMEOUT = 5
 
 
 class CorosOAuth:
@@ -98,17 +100,22 @@ class CorosOAuth:
             session_id = session["id"]
             verifier = session.pop("verifier")
             client_id = current["client_id"]
+            expires = session["expires"]
             self.client._save_tokens(current)
 
         started = self.clock()
         try:
-            if self.http is None:
-                async with httpx.AsyncClient(timeout=20, trust_env=False) as http:
-                    response = await self._exchange(http, code, verifier, client_id)
-            else:
-                response = await self._exchange(self.http, code, verifier, client_id)
-            body = response.json()
-        except (httpx.HTTPError, ValueError):
+            async with asyncio.timeout(min(OAUTH_EXCHANGE_TIMEOUT, expires - started)):
+                if self.http is None:
+                    async with httpx.AsyncClient(timeout=20, trust_env=False) as http:
+                        response = await self._exchange(http, code, verifier, client_id)
+                else:
+                    response = await self._exchange(self.http, code, verifier, client_id)
+                body = response.json()
+        except asyncio.CancelledError:
+            await self._failed(session_id)
+            raise
+        except (httpx.HTTPError, ValueError, TimeoutError):
             await self._failed(session_id)
             return False
         if not 200 <= response.status_code < 300 or not isinstance(body, dict):
@@ -158,14 +165,45 @@ class CallbackServer:
         self.port = port
         self.path = urlsplit(oauth.redirect_uri).path
         self.server = None
+        self._handlers = {}
+        self._closing = False
 
     async def start(self):
-        self.server = await asyncio.start_server(self._handle, "127.0.0.1", self.port, limit=8192)
+        self._closing = False
+        self.server = await asyncio.start_server(self._accept, "127.0.0.1", self.port, limit=8192)
+
+    def _accept(self, reader, writer):
+        if self._closing:
+            writer.transport.abort()
+            return
+        task = asyncio.create_task(self._handle(reader, writer))
+        self._handlers[task] = writer
+        task.add_done_callback(self._handler_done)
+
+    def _handler_done(self, task):
+        self._handlers.pop(task, None)
+        if not task.cancelled():
+            task.exception()
 
     async def close(self):
         if self.server:
+            self._closing = True
             self.server.close()
-            await self.server.wait_closed()
+            deadline = asyncio.get_running_loop().time() + CALLBACK_CLOSE_TIMEOUT
+            handlers = list(self._handlers)
+            for task in handlers:
+                # В Python 3.13 wait_closed ждёт и активные соединения.
+                self._handlers[task].transport.abort()
+                task.cancel()
+            if handlers:
+                _, pending = await asyncio.wait(handlers, timeout=CALLBACK_CLOSE_TIMEOUT)
+                for task in pending:
+                    task.cancel()
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await self.server.wait_closed()
+            except TimeoutError:
+                pass
 
     async def _handle(self, reader, writer):
         result_page = False
@@ -191,6 +229,13 @@ class CallbackServer:
             # Ошибка обработчика не должна попасть в журнал вместе с запросом.
             pass
         finally:
+            if self._closing:
+                writer.close()
+            else:
+                await self._respond(writer, result_page)
+
+    async def _respond(self, writer, result_page):
+        try:
             # Ни результат обмена, ни параметры запроса не отражаются в ответе.
             headers = b"Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n"
             if result_page:
@@ -198,8 +243,9 @@ class CallbackServer:
                 writer.write(b"HTTP/1.1 200 OK\r\n" + headers + b"Content-Type: text/plain; charset=utf-8\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
             else:
                 writer.write(b"HTTP/1.1 303 See Other\r\n" + headers + b"Location: " + (self.path + "/result").encode("ascii") + b"\r\nContent-Length: 0\r\n\r\n")
-            try:
+            async with asyncio.timeout(CALLBACK_CLOSE_TIMEOUT):
                 await writer.drain()
-            except (ConnectionError, OSError):
-                pass
+        except (ConnectionError, OSError, TimeoutError):
+            pass
+        finally:
             writer.close()

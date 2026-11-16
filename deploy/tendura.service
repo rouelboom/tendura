@@ -15,7 +15,9 @@ RestartSec=5
 WatchdogSec=120
 WatchdogSignal=SIGTERM
 NotifyAccess=main
-TimeoutStopSec=15
+# COROS: delivery lock 10s + token locks 2*30s + refresh 3*90s + retries 0.6s
+# + Telegram 10s + callback close 5s; leave time for the remaining shutdown.
+TimeoutStopSec=420
 
 [Install]
 WantedBy=multi-user.target

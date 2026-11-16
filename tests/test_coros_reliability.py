@@ -15,9 +15,13 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from tendura.coros.client import CorosClient, CorosTemporaryError
+from tendura.coros.client import (
+    COROS_LOCK_TIMEOUT, COROS_REFRESH_ATTEMPTS, COROS_REFRESH_TIMEOUT,
+    CorosAuthorizationError, CorosClient, CorosTemporaryError,
+)
+from tendura.coros.oauth import CALLBACK_CLOSE_TIMEOUT
 from tendura.core.notification_state import NotificationState
-from tendura.telegram.notifications import _check_coros_authorization
+from tendura.telegram.notifications import COROS_DELIVERY_TIMEOUT, _check_coros_authorization
 
 
 class CorosReliabilityTest(unittest.IsolatedAsyncioTestCase):
@@ -62,6 +66,79 @@ class CorosReliabilityTest(unittest.IsolatedAsyncioTestCase):
         self.clock += seconds
         for _ in range(5):
             await asyncio.sleep(0)
+
+    def stop_budget(self):
+        unit = (Path(__file__).resolve().parents[1] / 'deploy/tendura.service').read_text()
+        budget = int(next(line.split('=', 1)[1] for line in unit.splitlines()
+                          if line.startswith('TimeoutStopSec=')))
+        maximum = (2 * COROS_DELIVERY_TIMEOUT + 2 * COROS_LOCK_TIMEOUT
+                   + COROS_REFRESH_ATTEMPTS * COROS_REFRESH_TIMEOUT
+                   + sum(0.2 * (attempt + 1) for attempt in range(COROS_REFRESH_ATTEMPTS - 1))
+                   + CALLBACK_CLOSE_TIMEOUT)
+        self.assertGreater(budget, maximum)
+        return budget
+
+    async def test_job_queue_shutdown_keeps_delayed_rotation_within_unit_budget(self):
+        from telegram.ext import Application
+
+        for delays in ((18,), (89, 89, 89)):
+            with self.subTest(delays=delays):
+                self.save_tokens(self.tokens)
+                db = Path(self.tmp.name) / f'shutdown-{len(delays)}.db'
+                self.context.application.bot_data['settings'].state_db = db
+                NotificationState(db).record_mcp('temporary', 0, 'g1')
+                self.http.post.reset_mock()
+                self.bot.send_message.reset_mock()
+                application = Application.builder().token('123:dummy').build()
+                entered, release = asyncio.Queue(), asyncio.Queue()
+                send_entered, send_release = asyncio.Event(), asyncio.Event()
+                async def post(*args, **kwargs):
+                    await entered.put(True)
+                    await release.get()
+                    if self.http.post.await_count < len(delays):
+                        raise httpx.ConnectTimeout('synthetic')
+                    return self.rotation()
+                async def send(**kwargs):
+                    send_entered.set()
+                    await send_release.wait()
+                self.http.post.side_effect = post
+                self.bot.send_message.side_effect = send
+                async def job(_):
+                    await _check_coros_authorization(self.context)
+                await application.job_queue.start()
+                try:
+                    application.job_queue.run_once(job, 0)
+                    await asyncio.wait_for(entered.get(), 2)
+                    if not hasattr(self, 'clock'):
+                        self.use_clock()
+                    started = self.clock
+                    stopped = asyncio.create_task(application.job_queue.stop(wait=True))
+                    for attempt, delay in enumerate(delays):
+                        await self.advance(delay)
+                        self.assertFalse(stopped.done())
+                        release.put_nowait(True)
+                        await self.advance(0)
+                        if attempt < len(delays) - 1:
+                            await self.advance(0.2 * (attempt + 1))
+                            await entered.get()
+                    await send_entered.wait()
+                    await self.advance(9)
+                    self.assertFalse(stopped.done())
+                    send_release.set()
+                    for _ in range(10):
+                        await self.advance(0.1)
+                    self.assertTrue(stopped.done())
+                    await stopped
+                    self.assertLess(self.clock - started, self.stop_budget())
+                    saved = json.loads(self.path.read_text())
+                    self.assertEqual('rotated', saved['refresh_token'])
+                    self.assertNotIn('refresh_pending', saved)
+                    self.assertEqual(len(delays), self.http.post.await_count)
+                    self.bot.send_message.assert_awaited_once()
+                finally:
+                    send_release.set()
+                    if application.job_queue.scheduler.running:
+                        await application.job_queue.stop()
 
     async def test_slow_refresh_gets_full_budget_after_delivery_lock_wait(self):
         self.use_clock()
@@ -182,6 +259,7 @@ class CorosReliabilityTest(unittest.IsolatedAsyncioTestCase):
             application.job_queue.run_once(job, 0)
             await asyncio.wait_for(entered.wait(), 2)
             self.use_clock()
+            started = self.clock
             stopped = asyncio.create_task(application.job_queue.stop(wait=True))
             await self.advance(0)
             self.assertFalse(stopped.done())
@@ -191,11 +269,57 @@ class CorosReliabilityTest(unittest.IsolatedAsyncioTestCase):
                 await self.advance(0.1)
             self.assertTrue(stopped.done())
             await stopped
+            self.assertLess(self.clock - started, self.stop_budget())
             self.bot.send_message.assert_awaited_once()
             self.assertIn('refresh_pending', json.loads(self.path.read_text()))
         finally:
             if application.job_queue.scheduler.running:
                 await application.job_queue.stop()
+
+    async def test_invalid_grant_between_check_and_snapshot_cannot_report_recovery(self):
+        self.save_tokens({**self.tokens, 'expires_at': 10**12})
+        self.state.coros_transition('temporary', 86400, 0)
+        self.state.mark_coros_sent('temporary', 86400)
+        self.state.record_mcp('healthy', 86500, 'g1')
+        checked, release = asyncio.Event(), asyncio.Event()
+        check = self.client.check_authorization
+        async def pause_after_check():
+            await check()
+            checked.set()
+            await release.wait()
+        self.client.check_authorization = pause_after_check
+        task = asyncio.create_task(_check_coros_authorization(self.context))
+        await checked.wait()
+        self.http.post.assert_not_awaited()
+        other = CorosClient(self.path, client=self.http)
+        self.http.post.return_value = httpx.Response(400, json={'error': 'invalid_grant'})
+        with self.assertRaises(CorosAuthorizationError):
+            await other._refresh(self.http, self.tokens)
+        release.set()
+        await task
+        self.bot.send_message.assert_awaited_once()
+        self.assertIn('требует внимания', self.bot.send_message.await_args.kwargs['text'])
+        self.assertEqual('g1', json.loads(self.path.read_text())['generation'])
+        self.http.post.assert_awaited_once()
+
+    async def test_snapshot_rechecks_all_saved_errors_under_token_lock(self):
+        for flags, category in (({'refresh_pending': {'id': 'pending'}}, 'authorization'),
+                                ({'refresh_error': 'response'}, 'other'),
+                                ({'temporary_error': {'since': 0}}, 'temporary')):
+            with self.subTest(flags=flags):
+                self.save_tokens({**self.tokens, 'expires_at': 10**12})
+                self.state.record_mcp('healthy', 86500, 'g1')
+                check = CorosClient.check_authorization
+                async def concurrent_failure():
+                    await check(self.client)
+                    other = CorosClient(self.path)
+                    async with other._lock():
+                        other._save_tokens({**other._load_tokens(), **flags})
+                self.client.check_authorization = concurrent_failure
+                from tendura.telegram.notifications import _authorization_state
+                result = await _authorization_state(self.client, self.state)
+                self.assertEqual(category, result[0])
+        self.http.post.assert_not_awaited()
 
     async def test_network_uncertainty_notifies_in_same_run(self):
         for failure in (httpx.ReadTimeout('private'), httpx.WriteError('private')):

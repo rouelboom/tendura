@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -152,6 +153,153 @@ class OAuthTest(unittest.IsolatedAsyncioTestCase):
         update = SimpleNamespace(effective_user=SimpleNamespace(id=42), effective_chat=SimpleNamespace(id=42, type='private'), effective_message=message)
         await _coros_connect(update, context)
         self.assertIn('oauth_session', self.read())
+
+
+class OAuthLifecycleTest(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = OAuthTest.asyncSetUp
+    read = OAuthTest.read
+    start = OAuthTest.start
+
+    async def open_callback(self, server, target=None):
+        reader, writer = await asyncio.open_connection('127.0.0.1', server.server.sockets[0].getsockname()[1])
+        self.addCleanup(writer.close)
+        if target is not None:
+            writer.write(f'GET {target} HTTP/1.1\r\nHost: local\r\n\r\n'.encode())
+            await writer.drain()
+        return reader, writer
+
+    async def test_close_cancels_exchange_and_incomplete_request_on_real_connections(self):
+        data = await self.start()
+        entered, cancelled = asyncio.Event(), asyncio.Event()
+        async def exchange(*args, **kwargs):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        self.http.post.side_effect = exchange
+        server = CallbackServer(self.oauth, 0)
+        await server.start()
+        self.addAsyncCleanup(server.close)
+        reader, _ = await self.open_callback(server, f'/callback?state={data["state"]}&code=synthetic-code')
+        await asyncio.wait_for(entered.wait(), 2)
+        incomplete, writer = await self.open_callback(server)
+        writer.write(b'GET /callback HTTP/1.1\r\n')
+        await writer.drain()
+        await asyncio.sleep(0)
+        self.assertEqual(2, len(server._handlers))
+        await asyncio.wait_for(server.close(), 1)
+        self.assertTrue(cancelled.is_set())
+        self.assertFalse(server._handlers)
+        self.assertEqual(b'', await asyncio.wait_for(reader.read(), 1))
+        try:
+            remaining = await asyncio.wait_for(incomplete.read(), 1)
+        except ConnectionResetError:
+            remaining = b''
+        self.assertEqual(b'', remaining)
+        self.assertEqual('old', self.read()['access_token'])
+        self.assertEqual('failed', await self.oauth.status())
+        self.assertFalse(await self.oauth.callback(data['state'], 'synthetic-code'))
+        self.http.post.assert_awaited_once()
+
+    async def test_success_and_replay_on_real_callback_connections(self):
+        data = await self.start()
+        server = CallbackServer(self.oauth, 0)
+        await server.start()
+        self.addAsyncCleanup(server.close)
+        target = f'/callback?state={data["state"]}&code=synthetic-code'
+        for _ in range(2):
+            reader, _ = await self.open_callback(server, target)
+            response = await asyncio.wait_for(reader.read(), 2)
+            self.assertIn(b'303 See Other', response)
+            self.assertNotIn(b'synthetic-code', response)
+            self.assertNotIn(data['state'].encode(), response)
+        reader, _ = await self.open_callback(server, '/callback/result')
+        response = await asyncio.wait_for(reader.read(), 2)
+        self.assertIn(b'200 OK', response)
+        self.assertNotIn(b'new-secret', response)
+        self.assertEqual('new-secret', self.read()['access_token'])
+        self.http.post.assert_awaited_once()
+        await server.close()
+        self.assertFalse(server._handlers)
+
+    async def test_close_is_bounded_when_cancellation_cleanup_waits_for_token_lock(self):
+        import fcntl
+        import os
+
+        data = await self.start()
+        entered = asyncio.Event()
+        async def exchange(*args, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+        self.http.post.side_effect = exchange
+        server = CallbackServer(self.oauth, 0)
+        await server.start()
+        self.addAsyncCleanup(server.close)
+        reader, _ = await self.open_callback(server, f'/callback?state={data["state"]}&code=synthetic-code')
+        await asyncio.wait_for(entered.wait(), 2)
+        fd = os.open(str(self.path) + '.lock', os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with patch('tendura.coros.oauth.CALLBACK_CLOSE_TIMEOUT', 0.1):
+                await asyncio.wait_for(server.close(), 1)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            self.assertFalse(server._handlers)
+            self.assertEqual(b'', await asyncio.wait_for(reader.read(), 1))
+            self.assertEqual('old', self.read()['access_token'])
+            self.assertTrue(self.read()['oauth_session']['used'])
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+        self.assertFalse(await self.oauth.callback(data['state'], 'synthetic-code'))
+        self.http.post.assert_awaited_once()
+
+    async def test_slow_streaming_exchange_obeys_total_and_session_deadlines(self):
+        for session_limited in (False, True):
+            with self.subTest(session_limited=session_limited):
+                self.oauth.clock = time.time
+                self.oauth.http = None
+                with patch('tendura.coros.oauth.SESSION_SECONDS', 0.25 if session_limited else 600):
+                    data = await self.start()
+                entered, finished = asyncio.Event(), asyncio.Event()
+                chunks = []
+                async def token_endpoint(reader, writer):
+                    try:
+                        await reader.readuntil(b'\r\n\r\n')
+                        writer.write(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n')
+                        entered.set()
+                        while True:
+                            writer.write(b'1\r\n \r\n')
+                            await writer.drain()
+                            chunks.append(True)
+                            await asyncio.sleep(0.02)
+                    except (ConnectionError, OSError):
+                        pass
+                    finally:
+                        writer.close()
+                        finished.set()
+                endpoint = await asyncio.start_server(token_endpoint, '127.0.0.1', 0)
+                server = CallbackServer(self.oauth, 0)
+                await server.start()
+                try:
+                    url = f'http://127.0.0.1:{endpoint.sockets[0].getsockname()[1]}/token'
+                    with patch('tendura.coros.oauth.TOKEN_URL', url), patch(
+                            'tendura.coros.oauth.OAUTH_EXCHANGE_TIMEOUT', 90 if session_limited else 0.25):
+                        reader, _ = await self.open_callback(server, f'/callback?state={data["state"]}&code=synthetic-code')
+                        await asyncio.wait_for(entered.wait(), 2)
+                        response = await asyncio.wait_for(reader.read(), 2)
+                    self.assertIn(b'303 See Other', response)
+                    self.assertNotIn(b'synthetic-code', response)
+                    self.assertGreater(len(chunks), 1)
+                    self.assertEqual('expired' if session_limited else 'failed', await self.oauth.status())
+                    self.assertEqual('old', self.read()['access_token'])
+                    self.assertFalse(await self.oauth.callback(data['state'], 'synthetic-code'))
+                    await asyncio.wait_for(finished.wait(), 2)
+                finally:
+                    await server.close()
+                    endpoint.close()
+                    await endpoint.wait_closed()
 
 
 class CallbackConfigTest(unittest.TestCase):

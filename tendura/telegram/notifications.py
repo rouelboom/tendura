@@ -84,23 +84,26 @@ async def _coros_delivery_lock(path):
         os.close(fd)
 
 
-async def _authorization_category(client: CorosClient) -> str:
+async def _authorization_state(client: CorosClient, state=None) -> tuple[str, float | None]:
     try:
         await client.check_authorization()
-        return "healthy"
+        if state is None:
+            return "healthy", None
+        mcp = await client.mcp_state(state) if isinstance(client, CorosClient) else state.mcp_state()
+        return mcp if mcp else ("unknown", None)
     except (CorosAuthorizationError, CorosUncertainError):
-        return "authorization"
+        return "authorization", None
     except CorosTemporaryError:
-        return "temporary"
+        return "temporary", None
     except CorosError:
-        return "other"
+        return "other", None
 
 
 async def _check_coros_authorization(context: ContextTypes.DEFAULT_TYPE) -> None:
     client: CorosClient = context.application.bot_data["coros_client"]
     settings: Settings = context.application.bot_data.get("settings")
     if settings is None or not hasattr(settings, "state_db"):
-        await _authorization_category(client)
+        await _authorization_state(client)
         return
     async with AsyncExitStack() as stack:
         deadline = asyncio.timeout(COROS_DELIVERY_TIMEOUT)
@@ -117,13 +120,9 @@ async def _check_coros_authorization(context: ContextTypes.DEFAULT_TYPE) -> None
 async def _deliver_coros_authorization(context: ContextTypes.DEFAULT_TYPE) -> None:
     client: CorosClient = context.application.bot_data["coros_client"]
     settings: Settings = context.application.bot_data["settings"]
-    category = await _authorization_category(client)
     state = NotificationState(settings.state_db)
+    category, since = await _authorization_state(client, state)
     now = time.time()
-    since = None
-    if category == "healthy":
-        mcp = await client.mcp_state(state) if isinstance(client, CorosClient) else state.mcp_state()
-        category, since = mcp if mcp else ("unknown", None)
     if not state.coros_transition(category, now, since):
         return
     messages = {

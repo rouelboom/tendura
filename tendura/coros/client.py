@@ -29,6 +29,8 @@ TOKEN_URL = "https://mcpeu.coros.com/oauth2/token"
 PROTOCOL_VERSION = "2025-06-18"
 # HTTPX ограничивает каждую сетевую фазу отдельно (20 секунд), а не весь обмен.
 COROS_REFRESH_TIMEOUT = 90
+COROS_LOCK_TIMEOUT = 30
+COROS_REFRESH_ATTEMPTS = 3
 
 _mcp_tokens: ContextVar = ContextVar("coros_mcp_tokens", default=None)
 
@@ -114,7 +116,12 @@ class CorosClient:
 
     async def mcp_state(self, state=None):
         async with self._lock():
-            generation = self._generation(self._load_tokens())
+            current = self._load_tokens()
+            # Между плановой проверкой и этим снимком другой процесс мог обновить отказ.
+            self._check_refresh_error(current)
+            if current.get("temporary_error"):
+                return "temporary", current["temporary_error"]["since"]
+            generation = self._generation(current)
             try:
                 return (state or self._state).mcp_state(generation)
             except (sqlite3.Error, OSError) as error:
@@ -209,7 +216,7 @@ class CorosClient:
             raise CorosLocalError("Не удалось открыть блокировку COROS") from None
         acquired = False
         try:
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + COROS_LOCK_TIMEOUT
             while True:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -245,12 +252,7 @@ class CorosClient:
                 current.update(generation=uuid.uuid4().hex, expires_at=None,
                                lifetime=None, migration_done=False)
                 self._save_tokens(current)
-            if current.get("refresh_pending"):
-                raise CorosUncertainError("Результат обновления COROS неизвестен")
-            if current.get("refresh_error"):
-                category = current["refresh_error"]
-                error_type = CorosAuthorizationError if category == "invalid_grant" else CorosResponseError
-                raise error_type("Обновление COROS невозможно")
+            self._check_refresh_error(current)
             if tokens is not None and (
                 tokens.get("access_token") != current["access_token"]
                 or (tokens.get("generation") is not None
@@ -260,7 +262,7 @@ class CorosClient:
             if tokens is None and not self._refresh_due(current):
                 return current
 
-            for attempt in range(3):
+            for attempt in range(COROS_REFRESH_ATTEMPTS):
                 current["refresh_pending"] = {"id": uuid.uuid4().hex,
                                               "generation": current["generation"]}
                 self._save_tokens(current)
@@ -274,10 +276,10 @@ class CorosClient:
                         )
                 except (httpx.ConnectError, httpx.ConnectTimeout):
                     current.pop("refresh_pending")
-                    if attempt == 2 and "temporary_error" not in current:
+                    if attempt == COROS_REFRESH_ATTEMPTS - 1 and "temporary_error" not in current:
                         current["temporary_error"] = {"category": "connection", "since": time.time()}
                     self._save_tokens(current)
-                    if attempt == 2:
+                    if attempt == COROS_REFRESH_ATTEMPTS - 1:
                         raise CorosTemporaryError("Не удалось соединиться с COROS") from None
                     await asyncio.sleep(0.2 * (attempt + 1))
                     continue
@@ -316,6 +318,14 @@ class CorosClient:
                 self._save_tokens(current)
                 return current
             raise AssertionError("unreachable")
+
+    @staticmethod
+    def _check_refresh_error(current: Mapping[str, Any]) -> None:
+        if current.get("refresh_pending"):
+            raise CorosUncertainError("Результат обновления COROS неизвестен")
+        if current.get("refresh_error"):
+            error_type = CorosAuthorizationError if current["refresh_error"] == "invalid_grant" else CorosResponseError
+            raise error_type("Обновление COROS невозможно")
 
     @staticmethod
     def _refresh_due(tokens: Mapping[str, Any]) -> bool:
