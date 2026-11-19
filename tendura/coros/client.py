@@ -69,6 +69,7 @@ class CorosActivity:
     distance_meters: int | None = None
     report: str | None = None
     perceived_effort: str | None = None
+    start_timestamp: int | None = None
 
 
 class CorosClient:
@@ -81,11 +82,21 @@ class CorosClient:
         self._temp_prefix = ".coros-" + hashlib.sha256(os.fsencode(token_file.name)).hexdigest()[:16] + "-"
 
     async def latest_activity(self, *, today: date) -> CorosActivity | None:
+        return await self._observe_mcp(self._latest_activity(today=today))
+
+    async def activities_on(self, day: date) -> list[CorosActivity]:
+        records = await self._observe_mcp(self._activity_records(day, day, limit=20))
+        return [activity for activity in activities_from_records(records) if activity.date == day]
+
+    async def activity_detail(self, activity: CorosActivity) -> CorosActivity:
+        return await self._observe_mcp(self._activity_detail(activity))
+
+    async def _observe_mcp(self, operation):
         observation = []
         context = _mcp_tokens.set(observation)
         try:
             try:
-                result = await self._latest_activity(today=today)
+                result = await operation
             except CorosTemporaryError:
                 await self._record_mcp("temporary", observation)
                 raise
@@ -128,11 +139,16 @@ class CorosClient:
                 raise CorosLocalError("Не удалось прочитать локальное состояние COROS") from error
 
     async def _latest_activity(self, *, today: date) -> CorosActivity | None:
-        records = await self._call_tool(
+        records = await self._activity_records(today - timedelta(days=1), today, limit=1)
+        activity = activity_from_records(records)
+        return await self._activity_detail(activity) if activity else None
+
+    async def _activity_records(self, start: date, end: date, *, limit: int) -> str:
+        return await self._call_tool(
             "querySportRecords",
             {
-                "startDate": (today - timedelta(days=1)).strftime("%Y%m%d"),
-                "endDate": today.strftime("%Y%m%d"),
+                "startDate": start.strftime("%Y%m%d"),
+                "endDate": end.strftime("%Y%m%d"),
                 "sportTypeCodes": [65535],
                 "minDistanceKm": None,
                 "maxDistanceKm": None,
@@ -140,12 +156,11 @@ class CorosClient:
                 "maxDurationMinutes": None,
                 "maxAveragePace": None,
                 "locationKeyword": None,
-                "limit": 1,
+                "limit": limit,
             },
         )
-        activity = activity_from_records(records)
-        if activity is None:
-            return None
+
+    async def _activity_detail(self, activity: CorosActivity) -> CorosActivity:
         detail = await self._call_tool(
             "getActivityDetail",
             {"labelId": activity.label_id, "sportType": activity.sport_type},
@@ -385,6 +400,11 @@ class CorosClient:
             raise CorosLocalError("Не удалось синхронизировать каталог COROS") from None
 
 
+def activities_from_records(text: str) -> list[CorosActivity]:
+    records = re.split(r"(?m)(?=^\d+\.\s)", text)
+    return [activity for record in records if (activity := activity_from_records(record))]
+
+
 def activity_from_records(text: str) -> CorosActivity | None:
     title_and_date = re.search(
         r"^\d+\.\s+(.+?)\s+—\s+(\d{4}-\d{2}-\d{2})$", text, re.MULTILINE
@@ -396,6 +416,7 @@ def activity_from_records(text: str) -> CorosActivity | None:
         raise CorosError("COROS изменил формат списка активностей")
     duration = re.search(r"Duration:\s*([0-9:]+)", text)
     distance = re.search(r"Distance:\s*([0-9.]+)\s*km", text)
+    start = re.search(r"startTimestamp\s*=\s*(\d+)", text)
     return CorosActivity(
         label_id=identity.group(1).strip(),
         sport_type=int(identity.group(2)),
@@ -403,6 +424,7 @@ def activity_from_records(text: str) -> CorosActivity | None:
         title=title_and_date.group(1).strip(),
         duration_seconds=_duration(duration.group(1)) if duration else None,
         distance_meters=round(float(distance.group(1)) * 1000) if distance else None,
+        start_timestamp=int(start.group(1)) if start else None,
     )
 
 

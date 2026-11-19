@@ -5,19 +5,19 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from tendura.coros.client import CorosAuthorizationError, CorosTemporaryError
-from tendura.telegram.bot import _comment_coros
+from tendura.telegram.bot import CommentDraft, _offer_coros_activities
 from tendura.telegram.notifications import _check_coros_authorization
 
 
 class CorosNotificationsTest(unittest.IsolatedAsyncioTestCase):
     async def test_command_explains_error_without_exception_details(self):
-        from datetime import timezone
+        from datetime import date, timezone
         message = SimpleNamespace(reply_text=AsyncMock())
         settings = SimpleNamespace(allowed_telegram_id=42, timezone=timezone.utc)
-        client = SimpleNamespace(latest_activity=AsyncMock(side_effect=CorosAuthorizationError('secret')))
+        client = SimpleNamespace(activities_on=AsyncMock(side_effect=CorosAuthorizationError('secret')))
         context = SimpleNamespace(application=SimpleNamespace(bot_data={'settings': settings, 'coros_client': client}), user_data={})
-        update = SimpleNamespace(effective_user=SimpleNamespace(id=42), effective_message=message)
-        await _comment_coros(update, context)
+        workout = SimpleNamespace(date=date(2026, 7, 20))
+        await _offer_coros_activities(message, context, CommentDraft("token", None), workout)
         response = message.reply_text.await_args.args[0]
         self.assertIn('повторный вход', response)
         self.assertNotIn('secret', response)
@@ -168,7 +168,7 @@ class CorosMcpStateTest(unittest.IsolatedAsyncioTestCase):
         settings = SimpleNamespace(allowed_telegram_id=42, timezone=timezone.utc)
         message = SimpleNamespace(reply_text=AsyncMock())
         context = SimpleNamespace(application=SimpleNamespace(bot_data={'settings': settings, 'coros_client': client}), user_data={})
-        update = SimpleNamespace(effective_user=SimpleNamespace(id=42), effective_message=message)
+        workout = SimpleNamespace(date=date(2026, 1, 1))
         for failure in (None, httpx.ConnectError('network failure')):
             http.post.side_effect = failure
             with self.assertRaises(CorosLocalError) as raised:
@@ -176,7 +176,7 @@ class CorosMcpStateTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(raised.exception.__cause__, sqlite3.OperationalError)
             if failure:
                 self.assertIsInstance(raised.exception.__cause__.__context__, CorosTemporaryError)
-            await _comment_coros(update, context)
+            await _offer_coros_activities(message, context, CommentDraft("token", None), workout)
             self.assertIn('локальное состояние COROS', message.reply_text.await_args.args[0])
             self.assertNotIn('disk full', message.reply_text.await_args.args[0])
 

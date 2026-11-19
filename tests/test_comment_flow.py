@@ -127,67 +127,75 @@ class CommentFlowTest(unittest.IsolatedAsyncioTestCase):
             self.training.workouts.await_args.kwargs["dates"],
         )
 
-    async def test_coros_report_is_attached_to_chosen_workout(self) -> None:
-        self.coros.latest_activity.return_value = CorosActivity(
-            "activity-1", 100, date(2026, 7, 20), "Outdoor Run", report="Отчёт с часов"
+    async def test_coros_looks_up_old_workout_and_saves_chosen_activity(self) -> None:
+        day = date(2026, 7, 10)
+        old = make_workout("old", day, "Длительная")
+        self.training.workouts.side_effect = [[self.morning], [old]]
+        first = CorosActivity("first", 100, day, "Outdoor Run", duration_seconds=900)
+        second = CorosActivity("second", 100, day, "Outdoor Run", duration_seconds=3600)
+        self.coros.activities_on.return_value = [first, second]
+        self.coros.activity_detail.return_value = CorosActivity(
+            "second", 100, day, "Outdoor Run", report="Отчёт с часов"
         )
-        yesterday = [
-            make_workout("workout-3", date(2026, 7, 20), "Темп"),
-            make_workout("workout-4", date(2026, 7, 20), "Заминка", sort=2),
-        ]
-        self.training.workouts.return_value = yesterday
 
         await self.command(_comment_coros)
+        self.coros.activities_on.assert_not_awaited()
+        query = await self.press(buttons(self.last_reply()[1])["← Ранее"])
+        options = buttons(query.edit_message_text.await_args.kwargs["reply_markup"])
+        query = await self.press(options["10.07 · Длительная"])
 
-        text, markup = self.last_reply()
-        self.assertIn("20.07", text)
-        self.assertEqual([date(2026, 7, 20)], self.training.workouts.await_args.kwargs["dates"])
-        options = buttons(markup)
-        self.assertIn("Другие дни", options)
-        query = await self.press(options["Вчера · Заминка"])
+        self.coros.activities_on.assert_awaited_once_with(day)
+        self.coros.activity_detail.assert_not_awaited()
+        options = buttons(query.edit_message_text.await_args.kwargs["reply_markup"])
+        query = await self.press(options["2. Outdoor Run · 1:00:00"])
+        self.coros.activity_detail.assert_awaited_once_with(second)
         preview = query.edit_message_text.await_args.args[0]
-        self.assertIn("20.07.2026 «Заминка»", preview)
-        self.assertIn("COROS «Outdoor Run» от 20.07.2026", preview)
+        self.assertIn("10.07.2026 «Длительная»", preview)
+        self.assertIn("COROS «Outdoor Run» от 10.07.2026", preview)
+        self.training.update_comment.assert_not_awaited()
 
         await self.command(_confirm_comment)
+        self.training.update_comment.assert_awaited_once_with(old, "Отчёт с часов")
 
-        self.training.update_comment.assert_awaited_once_with(yesterday[1], "Отчёт с часов")
-
-    async def test_coros_report_with_single_workout_opens_preview(self) -> None:
-        self.coros.latest_activity.return_value = CorosActivity(
-            "activity-1", 100, self.today, "Outdoor Run", report="Отчёт с часов"
-        )
+    async def test_single_coros_activity_opens_preview_after_workout_selection(self) -> None:
+        activity = CorosActivity("first", 100, self.today, "Outdoor Run", report="Отчёт")
+        self.coros.activities_on.return_value = [activity]
+        self.coros.activity_detail.return_value = activity
         self.training.workouts.return_value = [self.morning]
 
         await self.command(_comment_coros)
+        query = await self.press(buttons(self.last_reply()[1])["Сегодня · Утренний кросс"])
 
-        text, markup = self.last_reply()
-        self.assertIn("«Утренний кросс»", text)
-        self.assertEqual(
-            ["Отправить", "Изменить", "Другая тренировка", "Отмена"], list(buttons(markup))
-        )
-        self.assertEqual("preview", self.context.user_data["comment_draft"].stage)
+        self.assertIn("«Утренний кросс»", query.edit_message_text.await_args.args[0])
+        self.assertIn("Отправить", buttons(query.edit_message_text.await_args.kwargs["reply_markup"]))
+        self.coros.activity_detail.assert_awaited_once_with(activity)
 
-    async def test_coros_without_workouts_on_date_offers_week(self) -> None:
-        self.coros.latest_activity.return_value = CorosActivity(
-            "activity-1", 100, self.today, "Outdoor Run", report="Отчёт с часов"
-        )
-        self.training.workouts.side_effect = [[], [self.morning, self.evening]]
+    async def test_coros_without_activities_allows_choosing_another_workout(self) -> None:
+        self.coros.activities_on.return_value = []
+        await self.command(_comment_coros)
+        query = await self.press(buttons(self.last_reply()[1])["Сегодня · Утренний кросс"])
+
+        self.assertIn("не вернул тренировок за 21.07.2026", query.edit_message_text.await_args.args[0])
+        options = buttons(query.edit_message_text.await_args.kwargs["reply_markup"])
+        query = await self.press(options["Другая тренировка"])
+        self.assertIn("← Ранее", buttons(query.edit_message_text.await_args.kwargs["reply_markup"]))
+        self.coros.activity_detail.assert_not_awaited()
+
+    async def test_missing_coros_report_keeps_activity_choices(self) -> None:
+        first = CorosActivity("first", 100, self.today, "Outdoor Run")
+        second = CorosActivity("second", 100, self.today, "Trail Run")
+        self.coros.activities_on.return_value = [first, second]
+        self.coros.activity_detail.return_value = first
 
         await self.command(_comment_coros)
+        query = await self.press(buttons(self.last_reply()[1])["Сегодня · Утренний кросс"])
+        options = buttons(query.edit_message_text.await_args.kwargs["reply_markup"])
+        query = await self.press(options["1. Outdoor Run"])
 
-        self.assertEqual(7, len(self.training.workouts.await_args.kwargs["dates"]))
-        self.assertIn("← Ранее", buttons(self.last_reply()[1]))
-
-    async def test_missing_coros_report_does_not_create_draft(self) -> None:
-        self.coros.latest_activity.return_value = CorosActivity(
-            "activity-1", 100, self.today, "Outdoor Run"
-        )
-
-        await self.command(_comment_coros)
-
-        self.assertNotIn("comment_draft", self.context.user_data)
-        self.assertIn("не найден", self.last_reply()[0])
+        self.assertIn("нет отчёта", query.edit_message_text.await_args.args[0])
+        self.assertEqual(options, buttons(query.edit_message_text.await_args.kwargs["reply_markup"]))
+        await self.command(_confirm_comment)
+        self.training.update_comment.assert_not_awaited()
 
     async def test_comment_without_text_asks_text_after_selection(self) -> None:
         await self.command(_prepare_comment)
@@ -267,30 +275,26 @@ class CommentFlowTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("10.07.2026 «Длительная»", query.edit_message_text.await_args.args[0])
 
-    async def test_failed_coros_start_invalidates_previous_draft(self) -> None:
+    async def test_coros_start_invalidates_previous_preview(self) -> None:
         await self.command(_prepare_comment, "Ручной")
         await self.press(buttons(self.last_reply()[1])["Сегодня · Утренний кросс"])
-        self.coros.latest_activity.return_value = None
 
         await self.command(_comment_coros)
         await self.command(_confirm_comment)
 
-        self.assertNotIn("comment_draft", self.context.user_data)
+        self.assertIn("Нет подготовленного", self.last_reply()[0])
         self.training.update_comment.assert_not_awaited()
 
-    async def test_coros_retry_keeps_activity_date(self) -> None:
-        self.coros.latest_activity.return_value = CorosActivity(
-            "activity-1", 100, date(2026, 7, 20), "Outdoor Run", report="Отчёт"
-        )
-        self.training.workouts.side_effect = [TrainingEnduranceError("boom")]
+    async def test_coros_retry_keeps_workout_window(self) -> None:
+        self.training.workouts.side_effect = [TrainingEnduranceError("boom"), [self.morning]]
 
         await self.command(_comment_coros)
-        self.training.workouts.side_effect = [[], [self.morning, self.evening]]
         await self.press(buttons(self.last_reply()[1])["Повторить"])
 
-        calls = self.training.workouts.await_args_list
-        self.assertEqual([date(2026, 7, 20)], calls[-2].kwargs["dates"])
-        self.assertEqual(7, len(calls[-1].kwargs["dates"]))
+        first, second = self.training.workouts.await_args_list
+        self.assertEqual(first.kwargs["dates"], second.kwargs["dates"])
+        self.assertEqual(7, len(second.kwargs["dates"]))
+        self.coros.activities_on.assert_not_awaited()
 
     async def test_repeated_confirm_does_not_write_again(self) -> None:
         await self.command(_prepare_comment, "Текст")

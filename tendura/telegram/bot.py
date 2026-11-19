@@ -34,7 +34,7 @@ from tendura.application.workouts import (
 )
 from tendura.config import Settings
 from tendura.coros.client import (
-    CorosAuthorizationError, CorosClient, CorosError, CorosLocalError,
+    CorosActivity, CorosAuthorizationError, CorosClient, CorosError, CorosLocalError,
     CorosResponseError, CorosTemporaryError, CorosUncertainError,
 )
 from tendura.coros.oauth import CallbackServer, CorosOAuth
@@ -90,7 +90,9 @@ class CommentDraft:
     source: str | None = None
     candidates: dict[str, Workout] = field(default_factory=dict)
     workout: Workout | None = None
-    stage: Literal["select", "text", "preview", "saving"] = "select"
+    stage: Literal["select", "coros", "text", "preview", "saving"] = "select"
+    from_coros: bool = False
+    coros_choices: dict[str, CorosActivity] = field(default_factory=dict)
     preview_version: int = 0
 
 
@@ -491,42 +493,85 @@ async def _send_period(
 async def _comment_coros(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await _allowed(update, context):
         return
-    context.user_data.pop("comment_draft", None)
-    message = update.effective_message
     settings: Settings = context.application.bot_data["settings"]
-    client: CorosClient = context.application.bot_data["coros_client"]
     today = datetime.now(settings.timezone).date()
+    draft = _start_comment_draft(context, None)
+    draft.from_coros = True
+    await _offer_workouts(update.effective_message, context, draft, _workout_window(today))
+
+
+def _coros_error_message(error: CorosError) -> str:
+    if isinstance(error, CorosAuthorizationError):
+        explanation = "COROS отклонил авторизацию; требуется повторный вход."
+    elif isinstance(error, CorosUncertainError):
+        explanation = "Результат обновления COROS неизвестен; требуется проверить доступ и повторно войти."
+    elif isinstance(error, CorosTemporaryError):
+        explanation = "COROS временно недоступен. Повторите позже."
+    elif isinstance(error, CorosLocalError):
+        explanation = "Не удалось прочитать или сохранить локальное состояние COROS."
+    elif isinstance(error, CorosResponseError):
+        explanation = "COROS вернул несовместимый ответ авторизации; проверьте конфигурацию."
+    else:
+        explanation = "Не удалось получить отчёт из COROS. Повторите позже."
+    return explanation
+
+
+async def _offer_coros_activities(target, context, draft: CommentDraft, workout: Workout) -> None:
+    client: CorosClient = context.application.bot_data["coros_client"]
+    draft.stage = "coros"
+    draft.text = draft.source = None
+    draft.coros_choices.clear()
+    back = ("Другая тренировка", f"days:{workout.date.isoformat()}")
     try:
-        activity = await client.latest_activity(today=today)
+        activities = await client.activities_on(workout.date)
     except CorosError as error:
-        if isinstance(error, CorosAuthorizationError):
-            explanation = "COROS отклонил авторизацию; требуется повторный вход."
-        elif isinstance(error, CorosUncertainError):
-            explanation = "Результат обновления COROS неизвестен; требуется проверить доступ и повторно войти."
-        elif isinstance(error, CorosTemporaryError):
-            explanation = "COROS временно недоступен. Повторите позже."
-        elif isinstance(error, CorosLocalError):
-            explanation = "Не удалось прочитать или сохранить локальное состояние COROS."
-        elif isinstance(error, CorosResponseError):
-            explanation = "COROS вернул несовместимый ответ авторизации; проверьте конфигурацию."
-        else:
-            explanation = "Не удалось получить отчёт из COROS. Повторите позже."
-        await message.reply_text(explanation)
+        await _send(target, _coros_error_message(error), _draft_keyboard(draft, [back]))
         return
-    if activity is None:
-        await message.reply_text("За последние 24 часа тренировок COROS не найдено.")
+    if not activities:
+        await _send(
+            target,
+            f"COROS не вернул тренировок за {workout.date:%d.%m.%Y}.",
+            _draft_keyboard(draft, [back]),
+        )
         return
-    if activity.report is None:
-        await message.reply_text("Для этой тренировки голосовой отчёт в COROS не найден.")
+    draft.coros_choices = {secrets.token_hex(4): activity for activity in activities}
+    if len(activities) == 1:
+        await _load_coros_report(target, context, draft, activities[0])
         return
-    draft = _start_comment_draft(
-        context,
-        activity.report,
-        source=f"отчёт COROS «{activity.title}» от {activity.date:%d.%m.%Y}",
+    await _show_coros_choices(
+        target, context, draft, f"Выберите активность COROS за {workout.date:%d.%m.%Y}."
     )
-    await _offer_workouts(
-        message, context, draft, [activity.date], other_days=True, auto_select=True
-    )
+
+
+async def _show_coros_choices(target, context, draft: CommentDraft, text: str) -> None:
+    settings: Settings = context.application.bot_data["settings"]
+    buttons = []
+    for number, (key, activity) in enumerate(draft.coros_choices.items(), start=1):
+        parts = [f"{number}. {activity.title}"]
+        if activity.start_timestamp is not None:
+            parts.append(f"{datetime.fromtimestamp(activity.start_timestamp, settings.timezone):%H:%M}")
+        if activity.duration_seconds is not None:
+            parts.append(str(timedelta(seconds=activity.duration_seconds)))
+        if activity.distance_meters is not None:
+            parts.append(f"{activity.distance_meters / 1000:g} км")
+        buttons.append((" · ".join(parts), f"coros:{key}"))
+    buttons.append(("Другая тренировка", f"days:{draft.workout.date.isoformat()}"))
+    await _send(target, text, _draft_keyboard(draft, buttons))
+
+
+async def _load_coros_report(target, context, draft: CommentDraft, activity: CorosActivity) -> None:
+    client: CorosClient = context.application.bot_data["coros_client"]
+    try:
+        detail = await client.activity_detail(activity)
+    except CorosError as error:
+        await _show_coros_choices(target, context, draft, _coros_error_message(error))
+        return
+    if not detail.report:
+        await _show_coros_choices(target, context, draft, "У выбранной активности COROS нет отчёта.")
+        return
+    draft.text = detail.report
+    draft.source = f"отчёт COROS «{detail.title}» от {detail.date:%d.%m.%Y}"
+    await _show_comment_preview(target, context, draft)
 
 
 async def _prepare_comment(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -577,7 +622,7 @@ async def _offer_workouts(
             "Не удалось получить тренировки Training Endurance. "
             + (
                 "Текст отчёта сохранён, повторите выбор."
-                if isinstance(draft, CommentDraft)
+                if isinstance(draft, CommentDraft) and draft.text is not None
                 else "Повторите выбор."
             ),
             _draft_keyboard(
@@ -641,6 +686,9 @@ async def _select_comment_workout(
     target, context: ContextTypes.DEFAULT_TYPE, draft: CommentDraft, workout: Workout
 ) -> None:
     draft.workout = workout
+    if draft.from_coros:
+        await _offer_coros_activities(target, context, draft, workout)
+        return
     if draft.text is None:
         draft.stage = "text"
         await _send(
@@ -717,6 +765,11 @@ async def _comment_callback(
         await query.edit_message_text("Подготовка отчёта отменена.")
         return
     if await _handle_selection_action(query, context, draft, action, value):
+        return
+    if action == "coros" and draft.stage == "coros":
+        activity = draft.coros_choices.get(value)
+        if activity is not None:
+            await _load_coros_report(query, context, draft, activity)
         return
     if action == "confirm" and draft.stage == "preview":
         # Подтверждение из прежнего предпросмотра не должно записать другой текст или тренировку.
