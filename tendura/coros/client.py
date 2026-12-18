@@ -162,7 +162,7 @@ class CorosClient:
 
     async def _activity_detail(self, activity: CorosActivity) -> CorosActivity:
         detail = await self._call_tool(
-            "getActivityDetail",
+            "queryActivitySummary",
             {"labelId": activity.label_id, "sportType": activity.sport_type},
         )
         return activity_with_detail(activity, detail)

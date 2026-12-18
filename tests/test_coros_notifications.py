@@ -122,7 +122,7 @@ class CorosMcpStateTest(unittest.IsolatedAsyncioTestCase):
             entered, release = asyncio.Event(), asyncio.Event()
             detail_ok = False
             async def post(url, *, json, headers):
-                if json['params']['name'] == 'getActivityDetail':
+                if json['params']['name'] == 'queryActivitySummary':
                     entered.set()
                     await release.wait()
                     if not detail_ok:

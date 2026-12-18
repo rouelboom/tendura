@@ -55,7 +55,7 @@ class CorosActivitiesTest(unittest.IsolatedAsyncioTestCase):
 2. Trail Run — 2026-07-10
    Duration: 1:00:00
    LabelId: second | SportType: 102"""
-        with patch.object(client, "_call_tool", side_effect=[records, "Workout Note: Report"]) as call:
+        with patch.object(client, "_call_tool", side_effect=[records, "Perceived Effort: Moderate\nWorkout Note: Report"]) as call:
             first, second = await client.activities_on(day)
             detail = await client.activity_detail(second)
 
@@ -70,4 +70,5 @@ class CorosActivitiesTest(unittest.IsolatedAsyncioTestCase):
             second.label_id, second.distance_meters, second.duration_seconds, second.start_timestamp
         ))
         self.assertEqual("Report", detail.report)
-        self.assertEqual(("getActivityDetail", {"labelId": "second", "sportType": 102}), call.await_args.args)
+        self.assertEqual("Moderate", detail.perceived_effort)
+        self.assertEqual(("queryActivitySummary", {"labelId": "second", "sportType": 102}), call.await_args.args)
