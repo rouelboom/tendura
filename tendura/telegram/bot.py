@@ -516,6 +516,10 @@ def _coros_error_message(error: CorosError) -> str:
     return explanation
 
 
+_COROS_SYNC_HINT = "Синхронизируйте последние тренировки с часами в приложении COROS и попробуйте снова."
+_COROS_RETRY = "🔄 Проверить снова"
+
+
 async def _offer_coros_activities(target, context, draft: CommentDraft, workout: Workout) -> None:
     client: CorosClient = context.application.bot_data["coros_client"]
     draft.stage = "coros"
@@ -530,23 +534,29 @@ async def _offer_coros_activities(target, context, draft: CommentDraft, workout:
     if not activities:
         await _send(
             target,
-            f"COROS не вернул тренировок за {workout.date:%d.%m.%Y}.",
-            _draft_keyboard(draft, [back]),
+            f"Тренировка за {workout.date:%d.%m.%Y} пока не найдена в COROS. {_COROS_SYNC_HINT}",
+            _draft_keyboard(draft, [(_COROS_RETRY, "retry_coros"), back]),
         )
         return
     draft.coros_choices = {secrets.token_hex(4): activity for activity in activities}
     if len(activities) == 1:
-        await _load_coros_report(target, context, draft, activities[0])
+        await _load_coros_report(target, context, draft, next(iter(draft.coros_choices)))
         return
     await _show_coros_choices(
         target, context, draft, f"Выберите активность COROS за {workout.date:%d.%m.%Y}."
     )
 
 
-async def _show_coros_choices(target, context, draft: CommentDraft, text: str) -> None:
+async def _show_coros_choices(
+    target, context, draft: CommentDraft, text: str, *, retry_key: str | None = None
+) -> None:
     settings: Settings = context.application.bot_data["settings"]
     buttons = []
+    if retry_key:
+        buttons.append((_COROS_RETRY, f"coros:{retry_key}"))
     for number, (key, activity) in enumerate(draft.coros_choices.items(), start=1):
+        if retry_key and len(draft.coros_choices) == 1:
+            break
         parts = [f"{number}. {activity.title}"]
         if activity.start_timestamp is not None:
             parts.append(f"{datetime.fromtimestamp(activity.start_timestamp, settings.timezone):%H:%M}")
@@ -559,15 +569,18 @@ async def _show_coros_choices(target, context, draft: CommentDraft, text: str) -
     await _send(target, text, _draft_keyboard(draft, buttons))
 
 
-async def _load_coros_report(target, context, draft: CommentDraft, activity: CorosActivity) -> None:
+async def _load_coros_report(target, context, draft: CommentDraft, key: str) -> None:
     client: CorosClient = context.application.bot_data["coros_client"]
     try:
-        detail = await client.activity_detail(activity)
+        detail = await client.activity_detail(draft.coros_choices[key])
     except CorosError as error:
         await _show_coros_choices(target, context, draft, _coros_error_message(error))
         return
     if not detail.report:
-        await _show_coros_choices(target, context, draft, "У выбранной активности COROS нет отчёта.")
+        await _show_coros_choices(
+            target, context, draft, f"Текстовый отчёт пока недоступен. {_COROS_SYNC_HINT}",
+            retry_key=key,
+        )
         return
     draft.text = detail.report
     draft.source = f"отчёт COROS «{detail.title}» от {detail.date:%d.%m.%Y}"
@@ -767,9 +780,13 @@ async def _comment_callback(
     if await _handle_selection_action(query, context, draft, action, value):
         return
     if action == "coros" and draft.stage == "coros":
-        activity = draft.coros_choices.get(value)
-        if activity is not None:
-            await _load_coros_report(query, context, draft, activity)
+        if value in draft.coros_choices:
+            await query.edit_message_text("Проверяю отчёт в COROS…")
+            await _load_coros_report(query, context, draft, value)
+        return
+    if action == "retry_coros" and draft.stage == "coros" and not draft.coros_choices:
+        await query.edit_message_text("Проверяю тренировки в COROS…")
+        await _offer_coros_activities(query, context, draft, draft.workout)
         return
     if action == "confirm" and draft.stage == "preview":
         # Подтверждение из прежнего предпросмотра не должно записать другой текст или тренировку.

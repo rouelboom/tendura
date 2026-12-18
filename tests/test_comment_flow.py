@@ -175,11 +175,33 @@ class CommentFlowTest(unittest.IsolatedAsyncioTestCase):
         await self.command(_comment_coros)
         query = await self.press(buttons(self.last_reply()[1])["Сегодня · Утренний кросс"])
 
-        self.assertIn("не вернул тренировок за 21.07.2026", query.edit_message_text.await_args.args[0])
+        self.assertIn("за 21.07.2026 пока не найдена", query.edit_message_text.await_args.args[0])
+        self.assertIn("Синхронизируйте", query.edit_message_text.await_args.args[0])
+        retry = buttons(query.edit_message_text.await_args.kwargs["reply_markup"])["🔄 Проверить снова"]
+        query = await self.press(retry)
+        self.assertEqual(2, self.coros.activities_on.await_count)
+        self.coros.activities_on.assert_awaited_with(self.today)
+        self.assertIn("Проверяю", query.edit_message_text.await_args_list[0].args[0])
         options = buttons(query.edit_message_text.await_args.kwargs["reply_markup"])
         query = await self.press(options["Другая тренировка"])
         self.assertIn("← Ранее", buttons(query.edit_message_text.await_args.kwargs["reply_markup"]))
         self.coros.activity_detail.assert_not_awaited()
+
+    async def test_coros_retry_finds_single_activity_then_report(self) -> None:
+        activity = CorosActivity("first", 100, self.today, "Outdoor Run")
+        self.coros.activities_on.side_effect = [[], [activity]]
+        self.coros.activity_detail.side_effect = [
+            activity, CorosActivity("first", 100, self.today, "Outdoor Run", report="Готово")
+        ]
+        await self.command(_comment_coros)
+        query = await self.press(buttons(self.last_reply()[1])["Сегодня · Утренний кросс"])
+        query = await self.press(buttons(query.edit_message_text.await_args.kwargs["reply_markup"])["🔄 Проверить снова"])
+        options = buttons(query.edit_message_text.await_args.kwargs["reply_markup"])
+        self.assertNotIn("1. Outdoor Run", options)
+        self.assertIn("Текстовый отчёт пока недоступен", query.edit_message_text.await_args.args[0])
+        query = await self.press(options["🔄 Проверить снова"])
+        self.assertIn("Готово", query.edit_message_text.await_args.args[0])
+        self.assertIn("Отправить", buttons(query.edit_message_text.await_args.kwargs["reply_markup"]))
 
     async def test_missing_coros_report_keeps_activity_choices(self) -> None:
         first = CorosActivity("first", 100, self.today, "Outdoor Run")
@@ -192,9 +214,23 @@ class CommentFlowTest(unittest.IsolatedAsyncioTestCase):
         options = buttons(query.edit_message_text.await_args.kwargs["reply_markup"])
         query = await self.press(options["1. Outdoor Run"])
 
-        self.assertIn("нет отчёта", query.edit_message_text.await_args.args[0])
-        self.assertEqual(options, buttons(query.edit_message_text.await_args.kwargs["reply_markup"]))
+        self.assertIn("Текстовый отчёт пока недоступен", query.edit_message_text.await_args.args[0])
+        self.assertIn("Синхронизируйте", query.edit_message_text.await_args.args[0])
+        updated = buttons(query.edit_message_text.await_args.kwargs["reply_markup"])
+        retry = updated.pop("🔄 Проверить снова")
+        self.assertEqual(options, updated)
+        query = await self.press(retry)
+        self.assertIn("Проверяю", query.edit_message_text.await_args_list[0].args[0])
+        self.assertIn("пока недоступен", query.edit_message_text.await_args.args[0])
         await self.command(_confirm_comment)
+        self.training.update_comment.assert_not_awaited()
+        self.coros.activity_detail.return_value = CorosActivity(
+            "first", 100, self.today, "Outdoor Run", report="После синхронизации"
+        )
+        query = await self.press(retry)
+        self.coros.activity_detail.assert_awaited_with(first)
+        self.coros.activities_on.assert_awaited_once_with(self.today)
+        self.assertIn("После синхронизации", query.edit_message_text.await_args.args[0])
         self.training.update_comment.assert_not_awaited()
 
     async def test_comment_without_text_asks_text_after_selection(self) -> None:
