@@ -1,0 +1,900 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import re
+import sqlite3
+import tempfile
+import time
+import unittest
+from contextlib import closing
+from datetime import time as dt_time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from telegram import InlineKeyboardMarkup
+
+from tendura.config import Settings
+from tendura.core.profiles import ProfileStore
+from tendura.telegram import accounts
+from tendura.telegram.accounts import (
+    block_command,
+    connect_command,
+    delete_command,
+    disconnect_command,
+    invite_command,
+    notifications_off_command,
+    notifications_on_command,
+    profile_command,
+    revoke_command,
+    start_command,
+    status_command,
+    time_command,
+    timezone_command,
+    unblock_command,
+)
+from tendura.telegram.bot import _send_period, build_application
+from tendura.training_endurance.oauth import (
+    DISCOVERY_URL,
+    PROVIDER,
+    SCOPES,
+    TrainingEnduranceOAuth,
+    TrainingEnduranceOAuthError,
+)
+
+AUTHORIZE_URL = "https://oauth.trainingendurance.com/authorize"
+TOKEN_URL = "https://oauth.trainingendurance.com/token"
+REDIRECT_URI = "https://bot.example/te/callback"
+CLIENT_ID = "registered-client-1"
+KEY = b"0123456789abcdef0123456789abcdef"
+SCOPE_VALUE = " ".join(SCOPES)
+
+
+def _buttons(markup: InlineKeyboardMarkup):
+    return {
+        button.text: button
+        for row in markup.inline_keyboard
+        for button in row
+    }
+
+
+class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state_db = Path(self.tmp.name) / "state.sqlite3"
+        self.settings = Settings.from_environ(
+            {
+                "TENDURA_TELEGRAM_TOKEN": "123:token",
+                "TENDURA_ALLOWED_TELEGRAM_ID": "1",
+                "TENDURA_STATE_DB": str(self.state_db),
+                "TENDURA_COROS_OAUTH_FILE": str(Path(self.tmp.name) / "coros.json"),
+                "TENDURA_TE_OAUTH_CLIENT_ID": CLIENT_ID,
+                "TENDURA_TE_OAUTH_REDIRECT_URI": REDIRECT_URI,
+                "TENDURA_TE_OAUTH_CALLBACK_PORT": "8080",
+                "TENDURA_TE_OAUTH_KEY": base64.b64encode(KEY).decode("ascii"),
+                "TENDURA_TE_OAUTH_KEY_VERSION": "1",
+            }
+        )
+        self.store = ProfileStore(self.state_db, key=KEY, key_version=1)
+        self.now = 1000.0
+        self.token_requests = 0
+        self.http_handler = self._default_http
+        self.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(self._http), trust_env=False
+        )
+        self.addAsyncCleanup(self.http.aclose)
+
+    def _http(self, request: httpx.Request):
+        return self.http_handler(request)
+
+    def _default_http(self, request: httpx.Request):
+        url = str(request.url)
+        if request.method == "GET" and url == DISCOVERY_URL:
+            return httpx.Response(
+                200,
+                json={
+                    "authorization_endpoint": AUTHORIZE_URL,
+                    "token_endpoint": TOKEN_URL,
+                },
+                request=request,
+            )
+        if request.method == "POST" and url == TOKEN_URL:
+            self.token_requests += 1
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": f"access-{self.token_requests}",
+                    "refresh_token": f"refresh-{self.token_requests}",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "scope": SCOPE_VALUE,
+                },
+                request=request,
+            )
+        if request.method == "POST" and url.endswith("/graphql"):
+            return httpx.Response(
+                200,
+                json={"data": {"userInfo": {"id": "te-user-1"}}},
+                request=request,
+            )
+        self.fail(f"unexpected request {request.method} {url}")
+
+    def _oauth(self) -> TrainingEnduranceOAuth:
+        return TrainingEnduranceOAuth(
+            self.store,
+            client_id=CLIENT_ID,
+            redirect_uri=REDIRECT_URI,
+            http=self.http,
+            clock=lambda: self.now,
+        )
+
+    def _context(
+        self,
+        *,
+        oauth: TrainingEnduranceOAuth | None = None,
+        args: tuple[str, ...] = (),
+        user_id: int = 1,
+        application_user_data: dict | None = None,
+        bot_data: dict | None = None,
+    ):
+        data = {"settings": self.settings, "profile_store": self.store}
+        if oauth is not None:
+            data["te_oauth"] = oauth
+        if bot_data:
+            data.update(bot_data)
+        app_user_data = {} if application_user_data is None else application_user_data
+        app_user_data.setdefault(user_id, {})
+        bot = SimpleNamespace(
+            username="tendura_bot",
+            get_me=AsyncMock(return_value=SimpleNamespace(username="tendura_bot")),
+        )
+        return SimpleNamespace(
+            application=SimpleNamespace(bot_data=data, user_data=app_user_data),
+            args=list(args),
+            user_data=app_user_data[user_id],
+            bot=bot,
+        )
+
+    def _message_update(
+        self,
+        *,
+        user_id: int = 1,
+        chat_id: int | None = None,
+        chat_type: str = "private",
+    ):
+        message = SimpleNamespace(text=None, reply_text=AsyncMock())
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=user_id),
+            effective_chat=SimpleNamespace(
+                id=user_id if chat_id is None else chat_id,
+                type=chat_type,
+            ),
+            effective_message=message,
+            callback_query=None,
+        )
+        return update, message
+
+    def _callback_update(
+        self,
+        user_id: int,
+        data: str,
+        *,
+        chat_id: int | None = None,
+        chat_type: str = "private",
+    ):
+        message = SimpleNamespace(text=None, reply_text=AsyncMock())
+        query = SimpleNamespace(
+            data=data,
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+            message=message,
+        )
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=user_id),
+            effective_chat=SimpleNamespace(
+                id=user_id if chat_id is None else chat_id,
+                type=chat_type,
+            ),
+            effective_message=message,
+            callback_query=query,
+        )
+        return update, query
+
+    async def _command(self, handler, context, *, user_id: int = 1):
+        update, message = self._message_update(user_id=user_id)
+        await handler(update, context)
+        call = message.reply_text.await_args
+        return call.args[0], call.kwargs.get("reply_markup")
+
+    async def _callback(self, context, user_id: int, data: str):
+        update, query = self._callback_update(user_id, data)
+        await accounts._account_callback(update, context)
+        call = query.edit_message_text.await_args
+        return call.args[0], call.kwargs.get("reply_markup"), query
+
+    def _add_profile(self, telegram_id: int):
+        token = f"synthetic-profile-token-{telegram_id}"
+        self.store.create_invitation(
+            token, created_at=self.now, expires_at=self.now + 86400
+        )
+        claim = self.store.claim_invitation(token, telegram_id, now=self.now)
+        self.assertEqual("created", claim.outcome)
+        return claim.profile
+
+    async def test_owner_invite_link_is_hashed_one_time_and_revoked(self) -> None:
+        with patch("tendura.telegram.accounts.time.time", return_value=1000.0):
+            text, _ = await self._command(
+                invite_command, self._context(user_id=1)
+            )
+        match = re.search(
+            r"https://t\.me/tendura_bot\?start=([A-Za-z0-9_-]+)", text
+        )
+        self.assertIsNotNone(match)
+        link = match.group(0)
+        self.assertNotIn(" ", link)
+        token = match.group(1)
+        invitation_id = int(re.search(r"№(\d+)", text).group(1))
+        self.assertIn("24", text)
+        self.assertNotIn(token.encode("utf-8"), self.state_db.read_bytes())
+        invitations = self.store.list_invitations()
+        self.assertEqual(1, len(invitations))
+        self.assertEqual(
+            hashlib.sha256(token.encode("utf-8")).hexdigest(),
+            invitations[0].token_hash,
+        )
+        self.assertEqual(1000.0, invitations[0].created_at)
+        self.assertEqual(1000.0 + 86400, invitations[0].expires_at)
+        self.assertEqual([], self.store.list_profiles())
+
+        text, _ = await self._command(
+            invite_command, self._context(user_id=42), user_id=42
+        )
+        self.assertIn("только владельцу", text)
+        self.assertEqual(1, len(self.store.list_invitations()))
+
+        group_update, group_message = self._message_update(
+            user_id=1, chat_id=-100, chat_type="group"
+        )
+        await invite_command(group_update, self._context(user_id=1))
+        self.assertIn("личном чате", group_message.reply_text.await_args.args[0])
+        self.assertEqual(1, len(self.store.list_invitations()))
+
+        with patch("tendura.telegram.accounts.time.time", return_value=1000.0):
+            status_text, _ = await self._command(
+                status_command, self._context(user_id=1)
+            )
+        self.assertIn(f"№{invitation_id}", status_text)
+        self.assertIn("активно", status_text)
+        self.assertIn("Профилей нет", status_text)
+
+        text, _ = await self._command(
+            revoke_command,
+            self._context(user_id=1, args=(str(invitation_id),)),
+        )
+        self.assertIn("отозвано", text)
+        self.assertEqual(
+            "revoked",
+            self.store.claim_invitation(token, 1001, now=1100.0).outcome,
+        )
+        self.assertIsNone(self.store.get_profile_by_telegram_id(1001))
+        text, _ = await self._command(
+            revoke_command,
+            self._context(user_id=1, args=(str(invitation_id),)),
+        )
+        self.assertIn("не найдено", text)
+        status_text, _ = await self._command(
+            status_command, self._context(user_id=1)
+        )
+        self.assertIn("отозвано", status_text)
+        self.assertNotIn(invitations[0].token_hash, status_text)
+
+    async def test_start_claims_invitation_and_handles_all_refusals(self) -> None:
+        self.store.create_invitation(
+            "token-main", created_at=1000.0, expires_at=1000.0 + 86400
+        )
+        context = self._context(user_id=1001, args=("token-main",))
+        with patch("tendura.telegram.accounts.time.time", return_value=1000.0):
+            text, markup = await self._command(
+                start_command, context, user_id=1001
+            )
+        self.assertIn("Профиль создан", text)
+        self.assertIn("Europe/Moscow", text)
+        self.assertIn("07:00", text)
+        labels = _buttons(markup)
+        self.assertIn("Подключить Training Endurance", labels)
+        self.assertIn("Изменить время", labels)
+        self.assertIn("Изменить пояс", labels)
+        profile = self.store.get_profile_by_telegram_id(1001)
+        self.assertIsNotNone(profile)
+        self.assertEqual("active", profile.status)
+        self.assertEqual("Europe/Moscow", profile.timezone)
+        self.assertEqual(dt_time(7, 0), profile.notification_time)
+        self.assertTrue(profile.notifications_enabled)
+        self.assertEqual(1001, self.store.list_invitations()[0].claimed_by)
+
+        with patch("tendura.telegram.accounts.time.time", return_value=1100.0):
+            repeated_text, _ = await self._command(
+                start_command, context, user_id=1001
+            )
+        self.assertIn("Профиль Tendura", repeated_text)
+        self.assertEqual(1, len(self.store.list_profiles()))
+
+        text, _ = await self._command(
+            start_command,
+            self._context(user_id=1002, args=("token-main",)),
+            user_id=1002,
+        )
+        self.assertIn("уже использовано", text)
+        self.assertIsNone(self.store.get_profile_by_telegram_id(1002))
+
+        self.store.create_invitation(
+            "token-expired", created_at=1000.0, expires_at=1500.0
+        )
+        with patch("tendura.telegram.accounts.time.time", return_value=1500.0):
+            text, _ = await self._command(
+                start_command,
+                self._context(user_id=1003, args=("token-expired",)),
+                user_id=1003,
+            )
+        self.assertIn("истёк", text)
+        self.assertIsNone(self.store.get_profile_by_telegram_id(1003))
+
+        revoked = self.store.create_invitation(
+            "token-revoked", created_at=1000.0, expires_at=2000.0
+        )
+        self.store.revoke_invitation(revoked.id, now=1100.0)
+        text, _ = await self._command(
+            start_command,
+            self._context(user_id=1004, args=("token-revoked",)),
+            user_id=1004,
+        )
+        self.assertIn("отозвано", text)
+        self.assertIsNone(self.store.get_profile_by_telegram_id(1004))
+
+        text, _ = await self._command(
+            start_command,
+            self._context(user_id=1005, args=("unknown",)),
+            user_id=1005,
+        )
+        self.assertIn("недействительно", text)
+
+        self.store.create_invitation(
+            "token-blocked", created_at=1000.0, expires_at=3000.0
+        )
+        blocked_profile = self.store.claim_invitation(
+            "token-blocked", 1006, now=1000.0
+        ).profile
+        self.store.set_profile_status(blocked_profile.id, "blocked")
+        with patch("tendura.telegram.accounts.time.time", return_value=1200.0):
+            text, _ = await self._command(
+                start_command,
+                self._context(user_id=1006, args=("token-blocked",)),
+                user_id=1006,
+            )
+        self.assertIn("заблокирован", text)
+        self.store.create_invitation(
+            "token-for-blocked", created_at=1000.0, expires_at=3000.0
+        )
+        with patch("tendura.telegram.accounts.time.time", return_value=1200.0):
+            text, _ = await self._command(
+                start_command,
+                self._context(user_id=1006, args=("token-for-blocked",)),
+                user_id=1006,
+            )
+        self.assertIn("заблокирован", text)
+        self.assertIsNone(self.store.list_invitations()[-1].claimed_by)
+
+        self.store.create_invitation(
+            "token-deleted", created_at=1000.0, expires_at=3000.0
+        )
+        deleted_profile = self.store.claim_invitation(
+            "token-deleted", 1007, now=1000.0
+        ).profile
+        self.store.delete_profile_data(deleted_profile.id, deleted_at=1100.0)
+        with patch("tendura.telegram.accounts.time.time", return_value=1200.0):
+            text, _ = await self._command(
+                start_command,
+                self._context(user_id=1007, args=("token-deleted",)),
+                user_id=1007,
+            )
+        self.assertIn("удалён", text)
+        self.store.create_invitation(
+            "token-after-delete", created_at=1000.0, expires_at=3000.0
+        )
+        with patch("tendura.telegram.accounts.time.time", return_value=1200.0):
+            text, _ = await self._command(
+                start_command,
+                self._context(user_id=1007, args=("token-after-delete",)),
+                user_id=1007,
+            )
+        self.assertIn("удалён", text)
+        self.assertIsNone(self.store.list_invitations()[-1].claimed_by)
+
+    async def test_start_and_owner_plain_start_behavior(self) -> None:
+        menu = AsyncMock()
+        update, _ = self._message_update(user_id=1)
+        context = self._context(user_id=1)
+        await start_command(update, context, menu_handler=menu)
+        menu.assert_awaited_once_with(update, context)
+        self.assertEqual([], self.store.list_profiles())
+
+        text, _ = await self._command(
+            start_command, self._context(user_id=1001), user_id=1001
+        )
+        self.assertIn("приглашению", text)
+        owner_with_token_text, _ = await self._command(
+            start_command,
+            self._context(user_id=1, args=("any-token",)),
+            user_id=1,
+        )
+        self.assertIn("не требуется", owner_with_token_text)
+
+    async def test_profile_settings_and_private_chat_only(self) -> None:
+        profile = self._add_profile(1001)
+        context = self._context(user_id=1001)
+
+        text, markup = await self._command(
+            profile_command, context, user_id=1001
+        )
+        self.assertIn("Europe/Moscow", text)
+        self.assertIn("07:00", text)
+        self.assertIn("включены", text)
+        self.assertIn("не подключён", text)
+        self.assertIn("Только чтение", text)
+        self.assertIn("Чтение и запись", text)
+        self.assertIn("повторный вход", text)
+        self.assertNotIn(REDIRECT_URI, text)
+        labels = _buttons(markup)
+        self.assertIn("Подключить Training Endurance", labels)
+        self.assertIn("Проверить подключение", labels)
+        self.assertIn("Удалить профиль", labels)
+
+        await self._command(
+            time_command,
+            self._context(user_id=1001, args=("08:30",)),
+            user_id=1001,
+        )
+        self.assertEqual(
+            dt_time(8, 30),
+            self.store.get_profile(profile.id).notification_time,
+        )
+        for bad in (("8:30",), ("25:00",), ("08:60",), ()):
+            await self._command(
+                time_command,
+                self._context(user_id=1001, args=bad),
+                user_id=1001,
+            )
+            self.assertEqual(
+                dt_time(8, 30),
+                self.store.get_profile(profile.id).notification_time,
+            )
+        await self._command(
+            timezone_command,
+            self._context(user_id=1001, args=("UTC",)),
+            user_id=1001,
+        )
+        self.assertEqual("UTC", self.store.get_profile(profile.id).timezone)
+        for bad in (("Mars/Base",), ("Europe/Moscow", "extra"), ("",)):
+            await self._command(
+                timezone_command,
+                self._context(user_id=1001, args=bad),
+                user_id=1001,
+            )
+            self.assertEqual("UTC", self.store.get_profile(profile.id).timezone)
+
+        await self._command(
+            notifications_off_command, context, user_id=1001
+        )
+        self.assertFalse(self.store.get_profile(profile.id).notifications_enabled)
+        await self._command(
+            notifications_on_command, context, user_id=1001
+        )
+        self.assertTrue(self.store.get_profile(profile.id).notifications_enabled)
+
+        text, _, _ = await self._callback(context, 1001, "ac:notify:off")
+        self.assertIn("отключены", text)
+        self.assertFalse(self.store.get_profile(profile.id).notifications_enabled)
+        text, _, _ = await self._callback(context, 1001, "ac:notify:on")
+        self.assertTrue(self.store.get_profile(profile.id).notifications_enabled)
+
+        group_update, group_message = self._message_update(
+            user_id=1001, chat_id=-100, chat_type="group"
+        )
+        await time_command(
+            group_update,
+            self._context(user_id=1001, args=("09:00",)),
+        )
+        self.assertIn("личном чате", group_message.reply_text.await_args.args[0])
+        self.assertEqual(
+            dt_time(8, 30),
+            self.store.get_profile(profile.id).notification_time,
+        )
+        group_update, group_query = self._callback_update(
+            1001, "ac:notify:off", chat_id=-100, chat_type="group"
+        )
+        await accounts._account_callback(group_update, context)
+        self.assertIn("личном чате", group_query.edit_message_text.await_args.args[0])
+        self.assertTrue(self.store.get_profile(profile.id).notifications_enabled)
+        mismatch_update, mismatch_query = self._callback_update(
+            1001, "ac:notify:off", chat_id=2002
+        )
+        await accounts._account_callback(mismatch_update, context)
+        self.assertIn(
+            "личном чате", mismatch_query.edit_message_text.await_args.args[0]
+        )
+        self.assertTrue(self.store.get_profile(profile.id).notifications_enabled)
+
+    async def test_oauth_buttons_confirm_only_own_attempt_in_private_chat(self) -> None:
+        first_profile = self._add_profile(1001)
+        second_profile = self._add_profile(1002)
+        oauth = self._oauth()
+        context = self._context(oauth=oauth, user_id=1001)
+
+        update, message = self._message_update(user_id=1001)
+        await connect_command(update, context)
+        text, markup = message.reply_text.await_args.args[0], message.reply_text.await_args.kwargs.get("reply_markup")
+        self.assertIn("Только чтение", text)
+        self.assertIn("Чтение и запись", text)
+        self.assertIn("Проверить подключение", text)
+        self.assertIn("повторный вход", text)
+        self.assertNotIn(REDIRECT_URI, text)
+        self.assertNotIn("access-", text)
+        labels = _buttons(markup)
+        authorize_url = labels["Открыть Training Endurance"].url
+        self.assertTrue(authorize_url.startswith(AUTHORIZE_URL + "?"))
+        state = re.search(r"[?&]state=([^&]+)", authorize_url).group(1)
+        self.assertNotIn(state, text)
+        self.assertEqual("ac:check", labels["Проверить подключение"].callback_data)
+
+        text, _, _ = await self._callback(context, 1001, "ac:check")
+        self.assertIn("не завершён", text)
+
+        self.assertTrue(await oauth.callback(state, "auth-code"))
+        confirm_text, confirm_markup, _ = await self._callback(
+            context, 1001, "ac:check"
+        )
+        self.assertIn("Подтвердите подключение", confirm_text)
+        confirm_button = _buttons(confirm_markup)["Подтвердить подключение"]
+        confirm_data = confirm_button.callback_data
+        self.assertLessEqual(len(confirm_data.encode("utf-8")), 64)
+        token = confirm_data.rsplit(":", 1)[1]
+        self.assertNotIn(token, confirm_text)
+
+        foreign_update, foreign_query = self._callback_update(1002, confirm_data)
+        await accounts._account_callback(
+            foreign_update, self._context(oauth=oauth, user_id=1002)
+        )
+        self.assertIn(
+            "недействительно", foreign_query.edit_message_text.await_args.args[0]
+        )
+        self.assertIsNone(
+            self.store.load_connection(first_profile.id, PROVIDER)
+        )
+        self.assertIsNone(
+            self.store.load_connection(second_profile.id, PROVIDER)
+        )
+
+        group_update, group_query = self._callback_update(
+            1001, confirm_data, chat_id=-100, chat_type="group"
+        )
+        await accounts._account_callback(group_update, context)
+        self.assertIn(
+            "личном чате", group_query.edit_message_text.await_args.args[0]
+        )
+        self.assertIsNone(
+            self.store.load_connection(first_profile.id, PROVIDER)
+        )
+
+        text, _, _ = await self._callback(context, 1001, confirm_data)
+        self.assertIn("подключён", text)
+        connection = self.store.load_connection(first_profile.id, PROVIDER)
+        self.assertIsNotNone(connection)
+        self.assertEqual("access-1", connection.access_token)
+        self.assertEqual("refresh-1", connection.refresh_token)
+        self.assertIsNone(
+            self.store.load_connection(second_profile.id, PROVIDER)
+        )
+
+        text, _, _ = await self._callback(context, 1001, confirm_data)
+        self.assertIn("недействительно", text)
+        self.assertEqual(1, connection.version)
+
+        update, message = self._message_update(user_id=1001)
+        await connect_command(update, context)
+        second_url = _buttons(
+            message.reply_text.await_args.kwargs["reply_markup"]
+        )["Открыть Training Endurance"].url
+        second_state = re.search(r"[?&]state=([^&]+)", second_url).group(1)
+        self.assertTrue(await oauth.callback(second_state, "auth-code"))
+        text, _, _ = await self._callback(context, 1001, confirm_data)
+        self.assertIn("недействительно", text)
+        self.assertEqual(
+            1, self.store.load_connection(first_profile.id, PROVIDER).version
+        )
+        _, check_markup, _ = await self._callback(context, 1001, "ac:check")
+        second_confirm = _buttons(check_markup)[
+            "Подтвердить подключение"
+        ].callback_data
+        self.assertNotEqual(confirm_data, second_confirm)
+        text, _, _ = await self._callback(context, 1001, second_confirm)
+        self.assertIn("подключён", text)
+        self.assertEqual(
+            2, self.store.load_connection(first_profile.id, PROVIDER).version
+        )
+
+    async def test_oauth_denial_and_failed_check_do_not_show_secrets(self) -> None:
+        self._add_profile(1001)
+        oauth = self._oauth()
+        context = self._context(oauth=oauth, user_id=1001)
+        update, message = self._message_update(user_id=1001)
+        await connect_command(update, context)
+        authorize_url = _buttons(
+            message.reply_text.await_args.kwargs["reply_markup"]
+        )["Открыть Training Endurance"].url
+        state = re.search(r"[?&]state=([^&]+)", authorize_url).group(1)
+        self.assertFalse(await oauth.callback(state, None))
+        denied_text, _, _ = await self._callback(context, 1001, "ac:check")
+        self.assertIn("не предоставлен", denied_text)
+        self.assertNotIn("access-", denied_text)
+        self.assertNotIn("refresh-", denied_text)
+        self.assertNotIn(REDIRECT_URI, denied_text)
+
+        def missing_scope(request: httpx.Request):
+            if request.method == "GET" and str(request.url) == DISCOVERY_URL:
+                return httpx.Response(
+                    200,
+                    json={
+                        "authorization_endpoint": AUTHORIZE_URL,
+                        "token_endpoint": TOKEN_URL,
+                    },
+                    request=request,
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "synthetic-private-access",
+                    "refresh_token": "synthetic-private-refresh",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "scope": "offline_access profile:read training:read",
+                },
+                request=request,
+            )
+
+        self.http_handler = missing_scope
+        update, message = self._message_update(user_id=1001)
+        await connect_command(update, context)
+        second_url = _buttons(
+            message.reply_text.await_args.kwargs["reply_markup"]
+        )["Открыть Training Endurance"].url
+        second_state = re.search(r"[?&]state=([^&]+)", second_url).group(1)
+        self.assertFalse(await oauth.callback(second_state, "code"))
+        failed_text, _, _ = await self._callback(context, 1001, "ac:check")
+        self.assertIn("Не удалось", failed_text)
+        for secret in ("synthetic-private-access", "synthetic-private-refresh"):
+            self.assertNotIn(secret, failed_text)
+
+    async def test_block_cancels_attempt_clears_drafts_and_blocks_access(self) -> None:
+        profile = self._add_profile(1001)
+        self.store.save_connection(
+            profile.id,
+            PROVIDER,
+            "te-user-1",
+            access_token="synthetic-access-block",
+            refresh_token="synthetic-refresh-block",
+            expires_at=self.now + 3600.0,
+            scopes=SCOPES,
+        )
+        oauth = self._oauth()
+        await oauth.start(profile.id, 1001)
+        app_user_data = {
+            1: {"comment_draft": "owner-draft"},
+            1001: {
+                "comment_draft": "target-comment",
+                "feedback_draft": "target-feedback",
+            },
+        }
+        text, _ = await self._command(
+            block_command,
+            self._context(
+                user_id=1,
+                args=("1001",),
+                oauth=oauth,
+                application_user_data=app_user_data,
+            ),
+            user_id=1,
+        )
+        self.assertIn("заблокирован", text)
+        self.assertEqual("blocked", self.store.get_profile(profile.id).status)
+        self.assertIsNone(await oauth.pending_confirmation(profile.id, 1001))
+        self.assertEqual("cancelled", (await oauth.status(profile.id)).state)
+        self.assertEqual({}, app_user_data[1001])
+        self.assertEqual({"comment_draft": "owner-draft"}, app_user_data[1])
+
+        text, _ = await self._command(
+            profile_command,
+            self._context(oauth=oauth, user_id=1001),
+            user_id=1001,
+        )
+        self.assertIn("заблокирован", text)
+        text, _, _ = await self._callback(
+            self._context(oauth=oauth, user_id=1001), 1001, "ac:connect"
+        )
+        self.assertIn("заблокирован", text)
+        self.assertEqual("cancelled", (await oauth.status(profile.id)).state)
+
+        get_workouts = AsyncMock()
+        update, message = self._message_update(user_id=1001)
+        await _send_period(
+            update,
+            self._context(
+                oauth=oauth,
+                user_id=1001,
+                bot_data={"get_workouts": get_workouts},
+            ),
+            [],
+        )
+        self.assertIn("не разрешён", message.reply_text.await_args.args[0])
+        get_workouts.execute.assert_not_awaited()
+
+        text, _ = await self._command(
+            unblock_command,
+            self._context(user_id=1, args=("1001",), oauth=oauth),
+            user_id=1,
+        )
+        self.assertIn("разблокирован", text)
+        self.assertEqual("active", self.store.get_profile(profile.id).status)
+
+    async def test_disconnect_confirmation_deletes_secrets_and_cancels_attempt(self) -> None:
+        profile = self._add_profile(1001)
+        self.store.save_connection(
+            profile.id,
+            PROVIDER,
+            "te-user-1",
+            access_token="synthetic-access-disconnect",
+            refresh_token="synthetic-refresh-disconnect",
+            expires_at=self.now + 3600.0,
+            scopes=SCOPES,
+        )
+        oauth = self._oauth()
+        await oauth.start(profile.id, 1001)
+        app_user_data = {
+            1001: {
+                "comment_draft": "draft-comment",
+                "feedback_draft": "draft-feedback",
+            }
+        }
+        context = self._context(
+            oauth=oauth,
+            user_id=1001,
+            application_user_data=app_user_data,
+        )
+        text, markup = await self._command(
+            disconnect_command, context, user_id=1001
+        )
+        self.assertIn("Отключить Training Endurance", text)
+        labels = _buttons(markup)
+        self.assertEqual("ac:disconnect_yes", labels["Отключить"].callback_data)
+        self.assertEqual("ac:disconnect_no", labels["Отмена"].callback_data)
+        self.assertIsNotNone(self.store.load_connection(profile.id, PROVIDER))
+
+        text, _, _ = await self._callback(context, 1001, "ac:disconnect_no")
+        self.assertIn("отменено", text)
+        self.assertIsNotNone(self.store.load_connection(profile.id, PROVIDER))
+
+        text, _, _ = await self._callback(context, 1001, "ac:disconnect_yes")
+        self.assertIn("отключён", text)
+        self.assertIsNone(self.store.load_connection(profile.id, PROVIDER))
+        self.assertEqual({}, app_user_data[1001])
+        self.assertIsNone(await oauth.pending_confirmation(profile.id, 1001))
+        with closing(sqlite3.connect(self.state_db)) as db:
+            self.assertEqual(
+                [(0,)],
+                db.execute(
+                    "SELECT COUNT(*) FROM connections WHERE profile_id = ?",
+                    (profile.id,),
+                ).fetchall(),
+            )
+
+    async def test_delete_flow_confirms_and_clears_secrets_and_drafts(self) -> None:
+        profile = self._add_profile(1001)
+        self.store.save_connection(
+            profile.id,
+            PROVIDER,
+            "te-user-1",
+            access_token="synthetic-access-delete",
+            refresh_token="synthetic-refresh-delete",
+            expires_at=self.now + 3600.0,
+            scopes=SCOPES,
+        )
+        oauth = self._oauth()
+        await oauth.start(profile.id, 1001)
+        app_user_data = {
+            1001: {
+                "comment_draft": "draft-comment",
+                "feedback_draft": "draft-feedback",
+            }
+        }
+        context = self._context(
+            oauth=oauth,
+            user_id=1001,
+            application_user_data=app_user_data,
+        )
+        text, markup = await self._command(delete_command, context, user_id=1001)
+        self.assertIn("Удалить профиль", text)
+        self.assertIn("30 дней", text)
+        labels = _buttons(markup)
+        self.assertEqual("ac:delete_yes", labels["Удалить"].callback_data)
+        self.assertEqual("ac:delete_no", labels["Отмена"].callback_data)
+        self.assertIsNotNone(self.store.load_connection(profile.id, PROVIDER))
+
+        text, _, _ = await self._callback(context, 1001, "ac:delete_no")
+        self.assertIn("отменено", text)
+        self.assertEqual("active", self.store.get_profile(profile.id).status)
+
+        text, _, _ = await self._callback(context, 1001, "ac:delete_yes")
+        self.assertIn("удалён", text)
+        deleted = self.store.get_profile(profile.id)
+        self.assertEqual("deleted", deleted.status)
+        self.assertIsNotNone(deleted.deleted_at)
+        self.assertIsNone(self.store.load_connection(profile.id, PROVIDER))
+        self.assertEqual({}, app_user_data[1001])
+        self.assertIsNone(await oauth.pending_confirmation(profile.id, 1001))
+        with self.assertRaises(TrainingEnduranceOAuthError):
+            await oauth.access(profile.id)
+
+        text, _ = await self._command(
+            profile_command, context, user_id=1001
+        )
+        self.assertIn("удалён", text)
+        text, _, _ = await self._callback(context, 1001, "ac:delete_yes")
+        self.assertIn("удалён", text)
+
+    async def test_deleted_profiles_are_purged_after_30_days(self) -> None:
+        profile = self._add_profile(1001)
+        self.store.save_connection(
+            profile.id,
+            PROVIDER,
+            "te-user-1",
+            access_token="synthetic-access-retention",
+            refresh_token="synthetic-refresh-retention",
+            expires_at=self.now + 3600.0,
+            scopes=SCOPES,
+        )
+        self.store.delete_profile_data(
+            profile.id, deleted_at=time.time() - 31 * 86400
+        )
+        self.assertIsNone(self.store.load_connection(profile.id, PROVIDER))
+        recent = self._add_profile(1002)
+        self.store.delete_profile_data(recent.id, deleted_at=time.time() - 86400)
+
+        await accounts._cleanup_job(
+            SimpleNamespace(
+                application=SimpleNamespace(
+                    bot_data={"profile_store": self.store}
+                )
+            )
+        )
+        self.assertIsNone(self.store.get_profile(profile.id))
+        self.assertIsNotNone(self.store.get_profile(recent.id))
+
+    async def test_startup_cleans_old_deleted_profiles_and_schedules_daily_job(self) -> None:
+        old = self._add_profile(3001)
+        self.store.delete_profile_data(old.id, deleted_at=time.time() - 31 * 86400)
+        recent = self._add_profile(3002)
+        self.store.delete_profile_data(recent.id, deleted_at=time.time() - 86400)
+
+        application = build_application(self.settings)
+        self.assertIsNone(self.store.get_profile(old.id))
+        self.assertIsNotNone(self.store.get_profile(recent.id))
+        self.assertIn(
+            "account-cleanup",
+            {job.name for job in application.job_queue.jobs()},
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

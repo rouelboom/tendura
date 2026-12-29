@@ -14,7 +14,7 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _KEY_SIZE = 32
 _NONCE_SIZE = 12
 
@@ -24,6 +24,18 @@ CREATE TABLE IF NOT EXISTS connection_versions (
     provider TEXT NOT NULL,
     version INTEGER NOT NULL CHECK (version >= 1),
     PRIMARY KEY (profile_id, provider)
+)
+"""
+
+_INVITATION_HASHES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS invitation_hashes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    claimed_by INTEGER,
+    claimed_at REAL,
+    revoked_at REAL
 )
 """
 
@@ -42,7 +54,8 @@ _SCHEMA = (
         timezone TEXT NOT NULL,
         notification_time TEXT NOT NULL,
         notifications_enabled INTEGER NOT NULL
-            CHECK (notifications_enabled IN (0, 1))
+            CHECK (notifications_enabled IN (0, 1)),
+        deleted_at REAL
     )
     """,
     """
@@ -60,11 +73,7 @@ _SCHEMA = (
     )
     """,
     _CONNECTION_VERSIONS_SCHEMA,
-    """
-    CREATE TABLE IF NOT EXISTS invitation_hashes (
-        token_hash TEXT PRIMARY KEY
-    )
-    """,
+    _INVITATION_HASHES_SCHEMA,
 )
 
 
@@ -84,6 +93,25 @@ class Profile:
     timezone: str
     notification_time: time
     notifications_enabled: bool
+    deleted_at: float | None = None
+
+
+@dataclass(frozen=True)
+class Invitation:
+    id: int
+    token_hash: str = field(repr=False)
+    created_at: float
+    expires_at: float
+    claimed_by: int | None
+    claimed_at: float | None
+    revoked_at: float | None
+
+
+@dataclass(frozen=True)
+class InvitationClaim:
+    outcome: str
+    profile: Profile | None
+    invitation_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -137,21 +165,107 @@ class ProfileStore:
 
     def get_profile(self, profile_id: int) -> Profile | None:
         with self._connection() as connection:
-            row = connection.execute(
-                "SELECT id, telegram_id, status, timezone, notification_time, "
-                "notifications_enabled FROM profiles WHERE id = ?",
-                (profile_id,),
-            ).fetchone()
-        return _profile_from_row(row)
+            return _get_profile(connection, "id = ?", (profile_id,))
 
     def get_profile_by_telegram_id(self, telegram_id: int) -> Profile | None:
         with self._connection() as connection:
-            row = connection.execute(
+            return _get_profile(connection, "telegram_id = ?", (telegram_id,))
+
+    def list_profiles(self) -> list[Profile]:
+        with self._connection() as connection:
+            rows = connection.execute(
                 "SELECT id, telegram_id, status, timezone, notification_time, "
-                "notifications_enabled FROM profiles WHERE telegram_id = ?",
-                (telegram_id,),
-            ).fetchone()
-        return _profile_from_row(row)
+                "notifications_enabled, deleted_at FROM profiles ORDER BY id"
+            ).fetchall()
+        return [profile for row in rows if (profile := _profile_from_row(row))]
+
+    def update_profile_settings(
+        self,
+        profile_id: int,
+        *,
+        timezone: str,
+        notification_time: time,
+        notifications_enabled: bool,
+    ) -> Profile | None:
+        with self._connection() as connection, _transaction(connection):
+            cursor = connection.execute(
+                "UPDATE profiles SET timezone = ?, notification_time = ?, "
+                "notifications_enabled = ? WHERE id = ?",
+                (
+                    timezone,
+                    notification_time.isoformat(),
+                    int(notifications_enabled),
+                    profile_id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                return None
+            return _get_profile(connection, "id = ?", (profile_id,))
+
+    def set_profile_status(self, profile_id: int, status: str) -> Profile | None:
+        with self._connection() as connection, _transaction(connection):
+            cursor = connection.execute(
+                "UPDATE profiles SET status = ? WHERE id = ?",
+                (status, profile_id),
+            )
+            if cursor.rowcount == 0:
+                return None
+            return _get_profile(connection, "id = ?", (profile_id,))
+
+    def delete_profile_data(self, profile_id: int, *, deleted_at: float) -> bool:
+        with self._connection() as connection, _transaction(connection):
+            cursor = connection.execute(
+                "UPDATE profiles SET status = 'deleted', deleted_at = ? "
+                "WHERE id = ? AND status != 'deleted'",
+                (deleted_at, profile_id),
+            )
+            if cursor.rowcount == 0:
+                return False
+            connection.execute(
+                "DELETE FROM connections WHERE profile_id = ?", (profile_id,)
+            )
+            return True
+
+    def purge_deleted_profiles(self, before: float) -> int:
+        with self._connection() as connection, _transaction(connection):
+            stale_telegram_ids = [
+                row[0]
+                for row in connection.execute(
+                    "SELECT telegram_id FROM profiles "
+                    "WHERE status = 'deleted' AND deleted_at IS NOT NULL "
+                    "AND deleted_at <= ?",
+                    (before,),
+                ).fetchall()
+            ]
+            stale_profiles = connection.execute(
+                "SELECT id FROM profiles "
+                "WHERE status = 'deleted' AND deleted_at IS NOT NULL "
+                "AND deleted_at <= ?",
+                (before,),
+            ).fetchall()
+            if not stale_profiles:
+                return 0
+            placeholders = ",".join("?" for _ in stale_profiles)
+            ids = tuple(row[0] for row in stale_profiles)
+            connection.execute(
+                f"DELETE FROM connections WHERE profile_id IN ({placeholders})",
+                ids,
+            )
+            connection.execute(
+                f"DELETE FROM connection_versions WHERE profile_id IN ({placeholders})",
+                ids,
+            )
+            connection.execute(
+                f"DELETE FROM profiles WHERE id IN ({placeholders})", ids
+            )
+            if stale_telegram_ids:
+                tg_placeholders = ",".join("?" for _ in stale_telegram_ids)
+                connection.execute(
+                    f"DELETE FROM invitation_hashes "
+                    f"WHERE claimed_by IN ({tg_placeholders})",
+                    tuple(stale_telegram_ids),
+                )
+            return len(stale_profiles)
 
     def save_connection(
         self,
@@ -420,13 +534,141 @@ class ProfileStore:
         self._key_version = key_version
 
     def save_invitation_token(self, token: str) -> str:
-        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        token_hash = _hash_token(token)
         with self._connection() as connection, _transaction(connection):
             connection.execute(
-                "INSERT INTO invitation_hashes (token_hash) VALUES (?)",
+                "INSERT INTO invitation_hashes "
+                "(token_hash, created_at, expires_at, claimed_by, claimed_at, revoked_at) "
+                "VALUES (?, 0, 0, NULL, NULL, 0)",
                 (token_hash,),
             )
         return token_hash
+
+    def create_invitation(
+        self, token: str, *, created_at: float, expires_at: float
+    ) -> Invitation:
+        token_hash = _hash_token(token)
+        with self._connection() as connection, _transaction(connection):
+            cursor = connection.execute(
+                "INSERT INTO invitation_hashes "
+                "(token_hash, created_at, expires_at, claimed_by, claimed_at, revoked_at) "
+                "VALUES (?, ?, ?, NULL, NULL, NULL)",
+                (token_hash, created_at, expires_at),
+            )
+            invitation_id = cursor.lastrowid
+        return Invitation(
+            id=invitation_id,
+            token_hash=token_hash,
+            created_at=created_at,
+            expires_at=expires_at,
+            claimed_by=None,
+            claimed_at=None,
+            revoked_at=None,
+        )
+
+    def revoke_invitation(self, invitation_id: int, *, now: float) -> bool:
+        with self._connection() as connection, _transaction(connection):
+            cursor = connection.execute(
+                "UPDATE invitation_hashes SET revoked_at = ? "
+                "WHERE id = ? AND claimed_by IS NULL AND revoked_at IS NULL",
+                (now, invitation_id),
+            )
+            return cursor.rowcount > 0
+
+    def list_invitations(self) -> list[Invitation]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT id, token_hash, created_at, expires_at, claimed_by, "
+                "claimed_at, revoked_at FROM invitation_hashes ORDER BY id"
+            ).fetchall()
+        return [
+            Invitation(
+                id=row[0],
+                token_hash=row[1],
+                created_at=row[2],
+                expires_at=row[3],
+                claimed_by=row[4],
+                claimed_at=row[5],
+                revoked_at=row[6],
+            )
+            for row in rows
+        ]
+
+    def claim_invitation(
+        self,
+        token: str,
+        telegram_id: int,
+        *,
+        now: float,
+        timezone: str = "Europe/Moscow",
+        notification_time: time = time(7, 0),
+        notifications_enabled: bool = True,
+    ) -> InvitationClaim:
+        token_hash = _hash_token(token)
+        with self._connection() as connection, _transaction(connection):
+            row = connection.execute(
+                "SELECT id, expires_at, claimed_by, revoked_at "
+                "FROM invitation_hashes WHERE token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+            if row is None:
+                return InvitationClaim("invalid", None)
+            invitation_id, expires_at, claimed_by, revoked_at = row
+            if revoked_at is not None:
+                return InvitationClaim("revoked", None, invitation_id)
+            if claimed_by is not None:
+                if claimed_by != telegram_id:
+                    return InvitationClaim("claimed", None, invitation_id)
+                profile = _get_profile(
+                    connection, "telegram_id = ?", (telegram_id,)
+                )
+                if profile is None:
+                    return InvitationClaim("deleted", None, invitation_id)
+                if profile.status == "blocked":
+                    return InvitationClaim("blocked", profile, invitation_id)
+                if profile.status == "deleted":
+                    return InvitationClaim("deleted", profile, invitation_id)
+                if profile.status == "active":
+                    return InvitationClaim("already_claimed", profile, invitation_id)
+                return InvitationClaim("blocked", profile, invitation_id)
+            if now >= expires_at:
+                return InvitationClaim("expired", None, invitation_id)
+            existing = _get_profile(
+                connection, "telegram_id = ?", (telegram_id,)
+            )
+            if existing is not None:
+                if existing.status == "blocked":
+                    return InvitationClaim("blocked", existing, invitation_id)
+                if existing.status == "deleted":
+                    return InvitationClaim("deleted", existing, invitation_id)
+                return InvitationClaim(
+                    "already_registered", existing, invitation_id
+                )
+            cursor = connection.execute(
+                "INSERT INTO profiles "
+                "(telegram_id, status, timezone, notification_time, notifications_enabled) "
+                "VALUES (?, 'active', ?, ?, ?)",
+                (
+                    telegram_id,
+                    timezone,
+                    notification_time.isoformat(),
+                    int(notifications_enabled),
+                ),
+            )
+            profile = Profile(
+                id=cursor.lastrowid,
+                telegram_id=telegram_id,
+                status="active",
+                timezone=timezone,
+                notification_time=notification_time,
+                notifications_enabled=notifications_enabled,
+            )
+            connection.execute(
+                "UPDATE invitation_hashes SET claimed_by = ?, claimed_at = ? "
+                "WHERE id = ?",
+                (telegram_id, now, invitation_id),
+            )
+            return InvitationClaim("created", profile, invitation_id)
 
     @contextmanager
     def _connection(self):
@@ -444,7 +686,7 @@ class ProfileStore:
         version = _schema_version(connection)
         if version == SCHEMA_VERSION:
             return
-        if version is not None and version != 1:
+        if version is not None and version not in (1, 2):
             raise RuntimeError(f"Неподдерживаемая версия схемы хранилища: {version}")
         connection.execute("BEGIN IMMEDIATE")
         try:
@@ -456,13 +698,15 @@ class ProfileStore:
                     "INSERT INTO schema_version (id, version) VALUES (1, ?)",
                     (SCHEMA_VERSION,),
                 )
-            elif version == 1:
-                connection.execute(_CONNECTION_VERSIONS_SCHEMA)
-                connection.execute(
-                    "INSERT OR IGNORE INTO connection_versions "
-                    "(profile_id, provider, version) "
-                    "SELECT profile_id, provider, version FROM connections"
-                )
+            elif version in (1, 2):
+                if version == 1:
+                    connection.execute(_CONNECTION_VERSIONS_SCHEMA)
+                    connection.execute(
+                        "INSERT OR IGNORE INTO connection_versions "
+                        "(profile_id, provider, version) "
+                        "SELECT profile_id, provider, version FROM connections"
+                    )
+                _upgrade_to_3(connection)
                 connection.execute(
                     "UPDATE schema_version SET version = ? WHERE id = 1",
                     (SCHEMA_VERSION,),
@@ -500,6 +744,44 @@ def _schema_version(connection: sqlite3.Connection) -> int | None:
         "SELECT version FROM schema_version WHERE id = 1"
     ).fetchone()
     return None if row is None else row[0]
+
+
+def _upgrade_to_3(connection: sqlite3.Connection) -> None:
+    columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(profiles)")
+    }
+    if "deleted_at" not in columns:
+        connection.execute("ALTER TABLE profiles ADD COLUMN deleted_at REAL")
+    invitation_columns = {
+        row[1]
+        for row in connection.execute("PRAGMA table_info(invitation_hashes)")
+    }
+    if "id" not in invitation_columns:
+        connection.execute(
+            "ALTER TABLE invitation_hashes RENAME TO invitation_hashes_old"
+        )
+        connection.execute(_INVITATION_HASHES_SCHEMA)
+        connection.execute(
+            "INSERT INTO invitation_hashes "
+            "(token_hash, created_at, expires_at, claimed_by, claimed_at, revoked_at) "
+            "SELECT token_hash, 0, 0, NULL, NULL, 0 FROM invitation_hashes_old"
+        )
+        connection.execute("DROP TABLE invitation_hashes_old")
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _get_profile(
+    connection: sqlite3.Connection, where: str, params: tuple
+) -> Profile | None:
+    row = connection.execute(
+        "SELECT id, telegram_id, status, timezone, notification_time, "
+        f"notifications_enabled, deleted_at FROM profiles WHERE {where}",
+        params,
+    ).fetchone()
+    return _profile_from_row(row)
 
 
 def _validate_key(key: bytes) -> bytes:
@@ -574,7 +856,15 @@ def _decrypt_tokens(
 def _profile_from_row(row) -> Profile | None:
     if row is None:
         return None
-    profile_id, telegram_id, status, timezone, notification_time, enabled = row
+    (
+        profile_id,
+        telegram_id,
+        status,
+        timezone,
+        notification_time,
+        enabled,
+        deleted_at,
+    ) = row
     return Profile(
         id=profile_id,
         telegram_id=telegram_id,
@@ -582,6 +872,7 @@ def _profile_from_row(row) -> Profile | None:
         timezone=timezone,
         notification_time=time.fromisoformat(notification_time),
         notifications_enabled=bool(enabled),
+        deleted_at=deleted_at,
     )
 
 

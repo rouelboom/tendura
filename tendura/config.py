@@ -69,18 +69,22 @@ class Settings:
 
     def validate_runtime(self) -> None:
         self.validate_coros_callback()
-        missing = [
-            name
-            for name, value in (
-                ("TENDURA_TELEGRAM_TOKEN", self.telegram_token),
-                ("TENDURA_ALLOWED_TELEGRAM_ID", self.allowed_telegram_id),
-                ("TENDURA_TRAINING_ENDURANCE_USER_ID", self.training_endurance_user_id),
-            )
-            if value is None
+        required = [
+            ("TENDURA_TELEGRAM_TOKEN", self.telegram_token),
+            ("TENDURA_ALLOWED_TELEGRAM_ID", self.allowed_telegram_id),
         ]
+        if self.te_oauth is None:
+            required.append(
+                ("TENDURA_TRAINING_ENDURANCE_USER_ID", self.training_endurance_user_id)
+            )
+        missing = [name for name, value in required if value is None]
         if missing:
             raise ConfigurationError("Не заданы переменные: " + ", ".join(missing))
-        if not self.training_endurance_session and not self.training_endurance_cookie:
+        if (
+            self.te_oauth is None
+            and not self.training_endurance_session
+            and not self.training_endurance_cookie
+        ):
             raise ConfigurationError(
                 "Нужен TENDURA_TRAINING_ENDURANCE_SESSION или TENDURA_TRAINING_ENDURANCE_COOKIE"
             )
@@ -94,6 +98,13 @@ class Settings:
             and 1 <= self.coros_callback_port <= 65535
         ):
             raise ConfigurationError("Некорректная конфигурация callback COROS")
+        if (
+            self.te_oauth is not None
+            and self.te_oauth.callback_port == self.coros_callback_port
+        ):
+            raise ConfigurationError(
+                "Порты callback COROS и Training Endurance должны различаться"
+            )
 
     def validate_alice(self) -> None:
         missing = [

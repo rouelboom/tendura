@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import base64
+import tempfile
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -9,11 +12,14 @@ from telegram import Chat, Message, ReplyKeyboardMarkup, Update, User
 from telegram.ext import CommandHandler, MessageHandler
 
 from tendura.config import Settings
+from tendura.telegram.accounts import ACCOUNT_COMMANDS, _account_callback
 from tendura.telegram.bot import (
     BOT_COMMANDS,
     MENU_LAYOUT,
     _menu_button,
+    _set_commands,
     _show_menu,
+    _shutdown_callback,
     build_application,
 )
 
@@ -25,6 +31,22 @@ def _settings() -> Settings:
             "TENDURA_ALLOWED_TELEGRAM_ID": "1",
             "TENDURA_TRAINING_ENDURANCE_SESSION": "session",
             "TENDURA_TRAINING_ENDURANCE_USER_ID": "athlete",
+        }
+    )
+
+
+def _oauth_settings(state_db: Path) -> Settings:
+    return Settings.from_environ(
+        {
+            "TENDURA_TELEGRAM_TOKEN": "123:token",
+            "TENDURA_ALLOWED_TELEGRAM_ID": "1",
+            "TENDURA_STATE_DB": str(state_db),
+            "TENDURA_COROS_OAUTH_FILE": str(state_db.parent / "coros.json"),
+            "TENDURA_TE_OAUTH_CLIENT_ID": "registered-client",
+            "TENDURA_TE_OAUTH_REDIRECT_URI": "https://bot.example/te/callback",
+            "TENDURA_TE_OAUTH_CALLBACK_PORT": "8080",
+            "TENDURA_TE_OAUTH_KEY": base64.b64encode(b"k" * 32).decode("ascii"),
+            "TENDURA_TE_OAUTH_KEY_VERSION": "1",
         }
     )
 
@@ -122,6 +144,88 @@ class BotCommandsTest(unittest.TestCase):
         self.assertEqual(1, limits.max_connections)
         self.assertEqual(0, limits.max_keepalive_connections)
 
+    def test_old_mode_does_not_create_accounts_state_or_handlers(self) -> None:
+        application = build_application(_settings())
+        self.assertNotIn("profile_store", application.bot_data)
+        self.assertNotIn("te_oauth", application.bot_data)
+        self.assertNotIn("te_callback", application.bot_data)
+        handlers = application.handlers[0]
+        commands = {
+            command
+            for handler in handlers
+            if isinstance(handler, CommandHandler)
+            for command in handler.commands
+        }
+        self.assertNotIn("invite", commands)
+        self.assertNotIn("profile", commands)
+        self.assertFalse(
+            any(
+                getattr(handler, "callback", None) is _account_callback
+                for handler in handlers
+            )
+        )
+
+    def test_oauth_mode_registers_handlers_before_legacy_start_and_text(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        application = build_application(
+            _oauth_settings(Path(directory.name) / "state.sqlite3")
+        )
+        self.assertIsNotNone(application.bot_data["profile_store"])
+        self.assertIsNotNone(application.bot_data["te_oauth"])
+        self.assertEqual(8080, application.bot_data["te_callback"].port)
+        handlers = application.handlers[0]
+        commands = {
+            command
+            for handler in handlers
+            if isinstance(handler, CommandHandler)
+            for command in handler.commands
+        }
+        expected = {
+            "start",
+            "profile",
+            "connect",
+            "check",
+            "time",
+            "timezone",
+            "notifications_on",
+            "notifications_off",
+            "disconnect",
+            "delete",
+            "invite",
+            "revoke",
+            "status",
+            "block",
+            "unblock",
+        }
+        self.assertLessEqual(expected, commands)
+        account_start = next(
+            index
+            for index, handler in enumerate(handlers)
+            if isinstance(handler, CommandHandler)
+            and "start" in handler.commands
+            and handler.callback is not _show_menu
+        )
+        legacy_start = next(
+            index
+            for index, handler in enumerate(handlers)
+            if isinstance(handler, CommandHandler)
+            and handler.callback is _show_menu
+        )
+        account_callback = next(
+            index
+            for index, handler in enumerate(handlers)
+            if getattr(handler, "callback", None) is _account_callback
+        )
+        text_index = max(
+            index
+            for index, handler in enumerate(handlers)
+            if isinstance(handler, MessageHandler)
+        )
+        self.assertLess(account_start, legacy_start)
+        self.assertLess(account_start, text_index)
+        self.assertLess(account_callback, text_index)
+
 
 class MenuTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -163,3 +267,51 @@ class MenuTest(unittest.IsolatedAsyncioTestCase):
                 self.message.text = label
                 await _menu_button(self.update, self.context)
                 handler.assert_awaited_once_with(self.update, self.context)
+
+
+class CallbackLifecycleTest(unittest.IsolatedAsyncioTestCase):
+    async def test_starts_and_closes_coros_and_te_callback_servers(self) -> None:
+        coros = SimpleNamespace(start=AsyncMock(), close=AsyncMock())
+        te = SimpleNamespace(start=AsyncMock(), close=AsyncMock())
+        set_commands = AsyncMock()
+        application = SimpleNamespace(
+            bot_data={
+                "settings": SimpleNamespace(te_oauth=object()),
+                "coros_callback": coros,
+                "te_callback": te,
+            },
+            bot=SimpleNamespace(set_my_commands=set_commands),
+        )
+        await _set_commands(application)
+        coros.start.assert_awaited_once()
+        te.start.assert_awaited_once()
+        commands = set_commands.await_args.args[0]
+        self.assertEqual(
+            [item.command for item in BOT_COMMANDS],
+            [item.command for item in commands[: len(BOT_COMMANDS)]],
+        )
+        self.assertEqual(
+            [item.command for item in ACCOUNT_COMMANDS],
+            [item.command for item in commands[len(BOT_COMMANDS) :]],
+        )
+        await _shutdown_callback(application)
+        coros.close.assert_awaited_once()
+        te.close.assert_awaited_once()
+
+    async def test_old_mode_sets_only_legacy_commands(self) -> None:
+        coros = SimpleNamespace(start=AsyncMock(), close=AsyncMock())
+        set_commands = AsyncMock()
+        application = SimpleNamespace(
+            bot_data={
+                "settings": SimpleNamespace(te_oauth=None),
+                "coros_callback": coros,
+            },
+            bot=SimpleNamespace(set_my_commands=set_commands),
+        )
+        await _set_commands(application)
+        coros.start.assert_awaited_once()
+        commands = set_commands.await_args.args[0]
+        self.assertEqual(
+            [item.command for item in BOT_COMMANDS],
+            [item.command for item in commands],
+        )

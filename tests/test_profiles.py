@@ -4,7 +4,9 @@ import hashlib
 import shutil
 import sqlite3
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date, time
 from pathlib import Path
@@ -770,6 +772,224 @@ class ProfileStoreTest(unittest.TestCase):
             scopes=SCOPES,
         )
         self.assertEqual(2, reconnected.version)
+
+
+    def test_migrates_schema_two_and_old_hashes_are_not_activatable(self) -> None:
+        path = self.directory / "schema-two.sqlite3"
+        old_hash = hashlib.sha256(b"legacy-invitation-token").hexdigest()
+        _execute(
+            path,
+            "CREATE TABLE schema_version "
+            "(id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)",
+        )
+        _execute(path, "INSERT INTO schema_version (id, version) VALUES (1, 2)")
+        _execute(
+            path,
+            "CREATE TABLE profiles (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "telegram_id INTEGER NOT NULL UNIQUE, status TEXT NOT NULL, "
+            "timezone TEXT NOT NULL, notification_time TEXT NOT NULL, "
+            "notifications_enabled INTEGER NOT NULL CHECK "
+            "(notifications_enabled IN (0, 1)))",
+        )
+        _execute(
+            path,
+            "CREATE TABLE connections (profile_id INTEGER NOT NULL "
+            "REFERENCES profiles(id), provider TEXT NOT NULL, "
+            "external_id TEXT NOT NULL, expires_at REAL NOT NULL, "
+            "scopes TEXT NOT NULL, version INTEGER NOT NULL CHECK (version >= 1), "
+            "nonce BLOB NOT NULL UNIQUE, ciphertext BLOB NOT NULL, "
+            "PRIMARY KEY (profile_id, provider), "
+            "UNIQUE (provider, external_id))",
+        )
+        _execute(
+            path,
+            "CREATE TABLE connection_versions (profile_id INTEGER NOT NULL "
+            "REFERENCES profiles(id), provider TEXT NOT NULL, "
+            "version INTEGER NOT NULL CHECK (version >= 1), "
+            "PRIMARY KEY (profile_id, provider))",
+        )
+        _execute(
+            path,
+            "CREATE TABLE invitation_hashes (token_hash TEXT PRIMARY KEY)",
+        )
+        _execute(
+            path,
+            "INSERT INTO invitation_hashes (token_hash) VALUES (?)",
+            (old_hash,),
+        )
+
+        store = ProfileStore(path, key=KEY, key_version=1)
+        claim = store.claim_invitation(
+            "legacy-invitation-token", 1001, now=100.0
+        )
+        self.assertNotEqual("created", claim.outcome)
+        self.assertIsNone(claim.profile)
+        self.assertIsNone(store.get_profile_by_telegram_id(1001))
+        self.assertEqual(
+            [(1, SCHEMA_VERSION)],
+            _fetchall(path, "SELECT id, version FROM schema_version"),
+        )
+        columns = {
+            row[1]
+            for row in _fetchall(path, "PRAGMA table_info(profiles)")
+        }
+        self.assertIn("deleted_at", columns)
+        self.assertEqual(
+            [(old_hash, 0, 0, None)],
+            _fetchall(
+                path,
+                "SELECT token_hash, expires_at, revoked_at, claimed_by "
+                "FROM invitation_hashes",
+            ),
+        )
+
+    def test_invitations_are_hashed_one_time_and_refuse_invalid_states(self) -> None:
+        token = "synthetic-invitation-token-one-time"
+        invitation = self.store.create_invitation(
+            token, created_at=1000.0, expires_at=2000.0
+        )
+        self.assertGreater(invitation.id, 0)
+        self.assertEqual(
+            hashlib.sha256(token.encode("utf-8")).hexdigest(),
+            invitation.token_hash,
+        )
+        self.assertNotIn(token.encode("utf-8"), self.path.read_bytes())
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.create_invitation(
+                token, created_at=1000.0, expires_at=2000.0
+            )
+
+        claim = self.store.claim_invitation(token, 1001, now=1500.0)
+        self.assertEqual("created", claim.outcome)
+        self.assertIsNotNone(claim.profile)
+        self.assertEqual("Europe/Moscow", claim.profile.timezone)
+        self.assertEqual(time(7, 0), claim.profile.notification_time)
+        self.assertTrue(claim.profile.notifications_enabled)
+        repeated = self.store.claim_invitation(token, 1001, now=1600.0)
+        self.assertEqual("already_claimed", repeated.outcome)
+        self.assertEqual(claim.profile, repeated.profile)
+        foreign = self.store.claim_invitation(token, 1002, now=1600.0)
+        self.assertEqual("claimed", foreign.outcome)
+        self.assertIsNone(self.store.get_profile_by_telegram_id(1002))
+        missing = self.store.claim_invitation("unknown", 1003, now=1600.0)
+        self.assertEqual("invalid", missing.outcome)
+
+        expired_token = "synthetic-invitation-expired"
+        self.store.create_invitation(
+            expired_token, created_at=1000.0, expires_at=2000.0
+        )
+        expired = self.store.claim_invitation(expired_token, 1004, now=2000.0)
+        self.assertEqual("expired", expired.outcome)
+        self.assertIsNone(self.store.get_profile_by_telegram_id(1004))
+
+        revoked_token = "synthetic-invitation-revoked"
+        revoked = self.store.create_invitation(
+            revoked_token, created_at=1000.0, expires_at=3000.0
+        )
+        self.assertTrue(self.store.revoke_invitation(revoked.id, now=1500.0))
+        self.assertFalse(self.store.revoke_invitation(revoked.id, now=1600.0))
+        self.assertFalse(
+            self.store.revoke_invitation(invitation.id, now=1600.0)
+        )
+        self.assertEqual(
+            "revoked",
+            self.store.claim_invitation(revoked_token, 1005, now=1600.0).outcome,
+        )
+        self.assertIsNone(self.store.get_profile_by_telegram_id(1005))
+
+    def test_claim_invitation_race_with_two_connections_creates_one_profile(self) -> None:
+        token = "synthetic-race-invitation"
+        self.store.create_invitation(token, created_at=1000.0, expires_at=5000.0)
+        barrier = threading.Barrier(2)
+        path = self.path
+
+        def claim(telegram_id: int):
+            store = ProfileStore(path, key=KEY, key_version=1)
+            barrier.wait()
+            return store.claim_invitation(token, telegram_id, now=2000.0)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(claim, (1001, 1002)))
+        outcomes = sorted(result.outcome for result in results)
+        self.assertEqual(["claimed", "created"], outcomes)
+        winner = next(result for result in results if result.outcome == "created")
+        loser = next(result for result in results if result.outcome == "claimed")
+        self.assertIn(winner.profile.telegram_id, (1001, 1002))
+        loser_id = 1002 if winner.profile.telegram_id == 1001 else 1001
+        self.assertIsNone(self.store.get_profile_by_telegram_id(loser_id))
+        self.assertEqual(
+            [(winner.profile.telegram_id,)],
+            _fetchall(self.path, "SELECT telegram_id FROM profiles"),
+        )
+        self.assertEqual(
+            [(winner.profile.telegram_id,)],
+            _fetchall(self.path, "SELECT claimed_by FROM invitation_hashes"),
+        )
+
+    def test_profile_settings_delete_and_retention_cleanup(self) -> None:
+        profile = self.create_profile(1001)
+        self.save_connection(profile.id, "training_endurance", "te-1")
+        updated = self.store.update_profile_settings(
+            profile.id,
+            timezone="UTC",
+            notification_time=time(8, 30),
+            notifications_enabled=False,
+        )
+        self.assertEqual("UTC", updated.timezone)
+        self.assertEqual(time(8, 30), updated.notification_time)
+        self.assertFalse(updated.notifications_enabled)
+        self.assertEqual(
+            "blocked", self.store.set_profile_status(profile.id, "blocked").status
+        )
+        self.assertEqual(
+            "active", self.store.set_profile_status(profile.id, "active").status
+        )
+        self.assertIsNone(
+            self.store.update_profile_settings(
+                999,
+                timezone="UTC",
+                notification_time=time(8, 30),
+                notifications_enabled=False,
+            )
+        )
+        self.assertIsNone(self.store.set_profile_status(999, "blocked"))
+
+        self.assertTrue(
+            self.store.delete_profile_data(profile.id, deleted_at=100.0)
+        )
+        self.assertFalse(
+            self.store.delete_profile_data(profile.id, deleted_at=100.0)
+        )
+        deleted = self.store.get_profile(profile.id)
+        self.assertEqual("deleted", deleted.status)
+        self.assertEqual(100.0, deleted.deleted_at)
+        self.assertIsNone(
+            self.store.load_connection(profile.id, "training_endurance")
+        )
+        second = self.create_profile(1002)
+        self.save_connection(second.id, "training_endurance", "te-2")
+        self.assertTrue(
+            self.store.delete_profile_data(second.id, deleted_at=500.0)
+        )
+
+        self.assertEqual(1, self.store.purge_deleted_profiles(100.0))
+        self.assertIsNone(self.store.get_profile(profile.id))
+        self.assertEqual(
+            "deleted", self.store.get_profile(second.id).status
+        )
+        self.assertEqual(
+            [],
+            _fetchall(
+                self.path,
+                "SELECT profile_id FROM connection_versions WHERE profile_id = ?",
+                (profile.id,),
+            ),
+        )
+        self.assertEqual(1, self.store.purge_deleted_profiles(500.0))
+        self.assertIsNone(self.store.get_profile(second.id))
+        self.assertEqual(
+            [], _fetchall(self.path, "SELECT id FROM profiles")
+        )
 
 
 def _fetchall(path: Path, query: str, params: tuple = ()) -> list[tuple]:

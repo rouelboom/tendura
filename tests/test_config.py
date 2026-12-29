@@ -171,3 +171,40 @@ class TeOAuthSettingsTest(unittest.TestCase):
                         self.values(TENDURA_TE_OAUTH_KEY=key)
                     )
                 self.assertNotIn(key, str(raised.exception))
+
+    def test_oauth_mode_runtime_does_not_require_legacy_te_credentials(self) -> None:
+        settings = Settings.from_environ(
+            self.values(
+                TENDURA_TELEGRAM_TOKEN="token",
+                TENDURA_ALLOWED_TELEGRAM_ID="123",
+            )
+        )
+        settings.validate_runtime()
+        with self.assertRaisesRegex(ConfigurationError, "TENDURA_ALLOWED_TELEGRAM_ID"):
+            Settings.from_environ(
+                self.values(TENDURA_TELEGRAM_TOKEN="token")
+            ).validate_runtime()
+        with self.assertRaisesRegex(ConfigurationError, "TENDURA_TELEGRAM_TOKEN"):
+            Settings.from_environ(
+                self.values(TENDURA_ALLOWED_TELEGRAM_ID="123")
+            ).validate_runtime()
+
+    def test_rejects_same_callback_port_for_coros_and_training_endurance(self) -> None:
+        with self.assertRaisesRegex(ConfigurationError, "различаться"):
+            Settings.from_environ(
+                self.values(
+                    TENDURA_TELEGRAM_TOKEN="token",
+                    TENDURA_ALLOWED_TELEGRAM_ID="123",
+                    TENDURA_COROS_REDIRECT_URI="https://bot.example/coros/callback",
+                    TENDURA_COROS_CALLBACK_PORT="8080",
+                )
+            ).validate_runtime()
+        settings = Settings.from_environ(
+            self.values(
+                TENDURA_TELEGRAM_TOKEN="token",
+                TENDURA_ALLOWED_TELEGRAM_ID="123",
+                TENDURA_COROS_REDIRECT_URI="https://bot.example/coros/callback",
+                TENDURA_COROS_CALLBACK_PORT="8081",
+            )
+        )
+        settings.validate_runtime()

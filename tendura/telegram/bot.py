@@ -46,6 +46,7 @@ from tendura.core.feedback import (
 )
 from tendura.core.models import Workout
 from tendura.core.notification_state import NotificationState
+from tendura.telegram.accounts import ACCOUNT_COMMANDS, setup_accounts
 from tendura.telegram.formatting import format_workouts
 from tendura.telegram.notifications import schedule_daily_notifications
 from tendura.telegram.polling import PollingRequest
@@ -130,6 +131,12 @@ def build_application(settings: Settings) -> Application:
         oauth = CorosOAuth(application.bot_data["coros_client"], settings.coros_redirect_uri)
         application.bot_data["coros_oauth"] = oauth
         application.bot_data["coros_callback"] = CallbackServer(oauth, settings.coros_callback_port)
+    if settings.te_oauth is not None:
+        setup_accounts(application, menu_handler=_show_menu)
+    if (
+        "coros_callback" in application.bot_data
+        or "te_callback" in application.bot_data
+    ):
         application.post_shutdown = _shutdown_callback
     application.add_handler(CommandHandler(("start", "menu"), _show_menu))
     application.add_handler(
@@ -166,14 +173,22 @@ def build_application(settings: Settings) -> Application:
 
 
 async def _set_commands(application: Application) -> None:
-    server = application.bot_data.get("coros_callback")
-    if server:
-        await server.start()
-    await application.bot.set_my_commands(BOT_COMMANDS)
+    for key in ("coros_callback", "te_callback"):
+        server = application.bot_data.get(key)
+        if server:
+            await server.start()
+    settings = application.bot_data.get("settings")
+    commands = BOT_COMMANDS
+    if settings is not None and getattr(settings, "te_oauth", None) is not None:
+        commands = BOT_COMMANDS + ACCOUNT_COMMANDS
+    await application.bot.set_my_commands(commands)
 
 
 async def _shutdown_callback(application: Application) -> None:
-    await application.bot_data["coros_callback"].close()
+    for key in ("coros_callback", "te_callback"):
+        server = application.bot_data.get(key)
+        if server:
+            await server.close()
 
 
 async def _coros_private(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -902,6 +917,8 @@ async def _save_comment(context: ContextTypes.DEFAULT_TYPE, draft: CommentDraft)
 
 
 async def _cancel_comment(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _allowed(update, context):
+        return
     context.user_data.pop("comment_draft", None)
     context.user_data.pop("feedback_draft", None)
     if update.effective_message:
