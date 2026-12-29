@@ -162,6 +162,27 @@ class ProfileStore:
                 (profile_id, provider),
             ).fetchone()
             if row is None:
+                existing = connection.execute(
+                    "SELECT profile_id, provider, external_id, nonce, ciphertext "
+                    "FROM connections ORDER BY profile_id, provider LIMIT 1"
+                ).fetchone()
+                if existing is not None:
+                    (
+                        existing_profile_id,
+                        existing_provider,
+                        existing_external_id,
+                        existing_nonce,
+                        existing_ciphertext,
+                    ) = existing
+                    _decrypt_tokens(
+                        self._key,
+                        self._key_version,
+                        existing_profile_id,
+                        existing_provider,
+                        existing_external_id,
+                        existing_nonce,
+                        existing_ciphertext,
+                    )
                 version = 1
             else:
                 stored_external_id, stored_version, nonce, ciphertext = row
@@ -374,28 +395,24 @@ class ProfileStore:
 
     @staticmethod
     def _ensure_schema(connection: sqlite3.Connection) -> None:
+        version = _schema_version(connection)
+        if version == SCHEMA_VERSION:
+            return
+        if version is not None:
+            raise RuntimeError(f"Неподдерживаемая версия схемы хранилища: {version}")
         connection.execute("BEGIN IMMEDIATE")
         try:
-            version = None
-            if connection.execute(
-                "SELECT 1 FROM sqlite_master "
-                "WHERE type = 'table' AND name = 'schema_version'"
-            ).fetchone():
-                row = connection.execute(
-                    "SELECT version FROM schema_version WHERE id = 1"
-                ).fetchone()
-                if row is not None:
-                    version = row[0]
-                    if version != SCHEMA_VERSION:
-                        raise RuntimeError(
-                            f"Неподдерживаемая версия схемы хранилища: {version}"
-                        )
-            for statement in _SCHEMA:
-                connection.execute(statement)
+            version = _schema_version(connection)
             if version is None:
+                for statement in _SCHEMA:
+                    connection.execute(statement)
                 connection.execute(
                     "INSERT INTO schema_version (id, version) VALUES (1, ?)",
                     (SCHEMA_VERSION,),
+                )
+            elif version != SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"Неподдерживаемая версия схемы хранилища: {version}"
                 )
             connection.execute("COMMIT")
         except BaseException:
@@ -414,6 +431,18 @@ def _transaction(connection: sqlite3.Connection):
         if connection.in_transaction:
             connection.execute("ROLLBACK")
         raise
+
+
+def _schema_version(connection: sqlite3.Connection) -> int | None:
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master "
+        "WHERE type = 'table' AND name = 'schema_version'"
+    ).fetchone() is None:
+        return None
+    row = connection.execute(
+        "SELECT version FROM schema_version WHERE id = 1"
+    ).fetchone()
+    return None if row is None else row[0]
 
 
 def _validate_key(key: bytes) -> bytes:

@@ -157,6 +157,20 @@ class ProfileStoreTest(unittest.TestCase):
             {row[0] for row in _fetchall(old_path, "SELECT name FROM sqlite_master")},
         )
 
+    def test_read_does_not_wait_for_concurrent_immediate_transaction(self) -> None:
+        profile = self.create_profile()
+        connection = self.save_connection(profile.id, "training_endurance", "te-1")
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            try:
+                self.assertEqual(profile, self.store.get_profile(profile.id))
+                self.assertEqual(
+                    connection,
+                    self.store.load_connection(profile.id, "training_endurance"),
+                )
+            finally:
+                writer.execute("ROLLBACK")
+
     def test_rejects_unknown_schema_version_without_creating_tables(self) -> None:
         path = self.directory / "future.sqlite3"
         _execute(
@@ -484,6 +498,36 @@ class ProfileStoreTest(unittest.TestCase):
             ProfileStore(self.path, key=b"short", key_version=1)
         with self.assertRaises(ValueError):
             ProfileStore(self.path, key=KEY, key_version=0)
+
+    def test_new_connection_rejects_wrong_key_for_existing_database(self) -> None:
+        first = self.create_profile(1001)
+        self.save_connection(first.id, "training_endurance", "te-1")
+        second = self.create_profile(1002)
+        query = (
+            "SELECT profile_id, provider, external_id, expires_at, scopes, "
+            "version, nonce, ciphertext FROM connections "
+            "ORDER BY profile_id, provider"
+        )
+        before = _fetchall(self.path, query)
+
+        for bad_store in (
+            ProfileStore(self.path, key=NEW_KEY, key_version=1),
+            ProfileStore(self.path, key=KEY, key_version=2),
+        ):
+            with self.assertRaises(ConnectionDecryptionError):
+                bad_store.save_connection(
+                    second.id,
+                    "training_endurance",
+                    "te-2",
+                    access_token=ACCESS_TOKEN_2,
+                    refresh_token=REFRESH_TOKEN_2,
+                    expires_at=2000.0,
+                    scopes=SCOPES,
+                )
+            self.assertEqual(before, _fetchall(self.path, query))
+        self.assertIsNone(
+            self.store.load_connection(second.id, "training_endurance")
+        )
 
     def test_key_rotation_reencrypts_all_connections_permanently(self) -> None:
         first = self.create_profile(1001)
