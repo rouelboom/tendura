@@ -7,10 +7,17 @@ import secrets
 import time
 from collections.abc import Mapping, MutableMapping
 from datetime import datetime, time as dt_time, timezone as dt_timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import TelegramError
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    Update,
+)
+from telegram.error import NetworkError, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -23,9 +30,17 @@ from tendura.core.notification_state import NotificationState
 from tendura.core.profiles import Invitation, Profile, ProfileStore
 from tendura.coros.oauth import CallbackServer
 from tendura.telegram.notifications import DAILY_KIND
+from tendura.training_endurance.client import (
+    TrainingEnduranceClient,
+    TrainingEnduranceError,
+)
 from tendura.training_endurance.oauth import (
     TrainingEnduranceOAuth,
+    TrainingEnduranceOAuthConnectionChangedError,
     TrainingEnduranceOAuthError,
+    TrainingEnduranceOAuthNotConnectedError,
+    TrainingEnduranceOAuthRevokedError,
+    TrainingEnduranceOAuthTemporaryError,
 )
 
 DEFAULT_TIMEZONE = "Europe/Moscow"
@@ -36,6 +51,44 @@ DRAFT_KEYS = ("comment_draft", "feedback_draft")
 CONFIRMATION_KEY = "account_confirmation"
 CONFIRMATION_TTL = 600
 MESSAGE_LIMIT = 4096
+PERMISSIONS_IMAGE = Path(__file__).with_name("oauth-permissions-ru.png")
+CONNECT_LABEL = "Подключить Training Endurance"
+RECONNECT_LABEL = "Подключить TE повторно"
+CHECK_LABEL = "Проверить подключение с TE"
+MENU_LAYOUT = (
+    ("Сегодня", "Завтра", "Неделя"),
+    ("Самочувствие и нагрузка",),
+    ("Отчёт из COROS", "Написать отчёт"),
+)
+PARTICIPANT_MENU_LAYOUT = (
+    ("Сегодня", "Завтра", "Неделя"),
+    ("Самочувствие и нагрузка",),
+    ("Написать отчёт",),
+)
+MENU_CONNECTION_LABELS = (CONNECT_LABEL, RECONNECT_LABEL, CHECK_LABEL)
+
+
+def menu_keyboard(*, owner: bool, connected: bool) -> ReplyKeyboardMarkup:
+    rows = [list(row) for row in (MENU_LAYOUT if owner else PARTICIPANT_MENU_LAYOUT)]
+    rows.append([RECONNECT_LABEL, CHECK_LABEL] if connected else [CONNECT_LABEL])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+
+
+def connection_connected(status) -> bool:
+    return status is not None and (
+        status.state == "connected"
+        or getattr(status, "connection_version", None) is not None
+    )
+
+
+def _connection_menu_keyboard(
+    context: ContextTypes.DEFAULT_TYPE, profile: Profile, *, connected: bool
+) -> ReplyKeyboardMarkup:
+    settings: Settings = context.application.bot_data["settings"]
+    return menu_keyboard(
+        owner=profile.telegram_id == settings.allowed_telegram_id,
+        connected=connected,
+    )
 
 ACCOUNT_COMMANDS = (
     BotCommand("profile", "Профиль и настройки"),
@@ -157,6 +210,14 @@ def _private_parts(update: Update):
 async def _reply(update: Update, text: str, reply_markup=None) -> None:
     query = update.callback_query
     if query is not None:
+        message = getattr(query, "message", None) or update.effective_message
+        if message is not None and getattr(message, "photo", None):
+            await message.reply_text(
+                text,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+            return
         try:
             await query.edit_message_text(
                 text,
@@ -165,7 +226,6 @@ async def _reply(update: Update, text: str, reply_markup=None) -> None:
             )
             return
         except TelegramError:
-            message = getattr(query, "message", None) or update.effective_message
             if message is not None:
                 await message.reply_text(
                     text,
@@ -284,11 +344,7 @@ async def start_command(
             profile = store.get_profile_by_telegram_id(user.id)
             if profile is not None:
                 if profile.status == "active":
-                    status = await oauth.status(profile.id)
-                    if (
-                        status.connection_version is not None
-                        and menu_handler is not None
-                    ):
+                    if menu_handler is not None:
                         await menu_handler(update, context)
                     else:
                         await _show_profile(update, context, profile)
@@ -319,12 +375,9 @@ async def start_command(
         )
         return
     if profile.status == "active":
-        oauth = context.application.bot_data.get("te_oauth")
-        if menu_handler is not None and oauth is not None:
-            status = await oauth.status(profile.id)
-            if status.connection_version is not None:
-                await menu_handler(update, context)
-                return
+        if menu_handler is not None:
+            await menu_handler(update, context)
+            return
         await _show_profile(update, context, profile)
     elif profile.status == "blocked":
         await _reply(
@@ -512,16 +565,11 @@ async def _connect_active(
             "Не удалось начать подключение Training Endurance. Попробуйте позже.",
         )
         return
-    text = (
-        "Подключение Training Endurance.\n"
-        "На странице запроса доступа выберите:\n"
+    caption = (
+        "Выберите права как на фото:\n"
         "• «Профиль и настройки» — «Только чтение».\n"
         "• «Тренировки и обсуждения» — «Чтение и запись».\n"
-        "Нажмите «Разрешить» и вернитесь в этот чат.\n"
-        "Затем нажмите «Проверить подключение».\n\n"
-        "Переподключение заменит текущее подключение. Если выбрали другие права, "
-        "отключите Training Endurance и подключите заново: повторный вход не "
-        "открывает выбор прав."
+        "Нажмите «Разрешить», вернитесь в чат и нажмите «Проверить подключение»."
     )
     keyboard = InlineKeyboardMarkup(
         [
@@ -533,8 +581,16 @@ async def _connect_active(
             ],
         ]
     )
+    message = update.effective_message
     try:
-        await _reply(update, text, keyboard)
+        try:
+            await message.reply_photo(
+                photo=PERMISSIONS_IMAGE.read_bytes(),
+                caption=caption,
+                reply_markup=keyboard,
+            )
+        except TelegramError:
+            await _reply(update, caption, keyboard)
     except TelegramError:
         await oauth.cancel(profile.id)
 
@@ -561,24 +617,53 @@ async def _check_active(
         return
     token = await oauth.pending_confirmation(profile.id, chat.id)
     if token is not None:
-        keyboard = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        "Подтвердить подключение",
-                        callback_data=f"ac:confirm:{token}",
-                    )
-                ]
-            ]
-        )
-        await _reply(
-            update,
-            "Вход выполнен. Подтвердите подключение Training Endurance в этом чате.",
-            keyboard,
-        )
+        await _confirm_active(update, context, profile, chat, token)
         return
     status = await oauth.status(profile.id)
-    await _reply(update, _oauth_status_message(status))
+    if not connection_connected(status):
+        await _reply(update, _oauth_status_message(status))
+        return
+    try:
+        access = await oauth.access(profile.id)
+    except TrainingEnduranceOAuthError as error:
+        await _reply(update, _check_error_message(error))
+        return
+    client = TrainingEnduranceClient(bearer_token=access.access_token)
+    try:
+        external_id = await client.current_user_id()
+    except TrainingEnduranceError:
+        await _reply(
+            update,
+            "Не удалось проверить подключение Training Endurance. Повторите позже.",
+        )
+        return
+    if external_id != access.external_id:
+        await _reply(
+            update,
+            "Профиль Training Endurance не совпадает с подключением. "
+            "Подключите аккаунт заново.",
+        )
+        return
+    await _reply(
+        update,
+        "Training Endurance подключён.",
+        _connection_menu_keyboard(context, profile, connected=True),
+    )
+
+
+def _check_error_message(error: TrainingEnduranceOAuthError) -> str:
+    if isinstance(error, TrainingEnduranceOAuthNotConnectedError):
+        return "Training Endurance не подключён. Подключите его командой /connect."
+    if isinstance(error, TrainingEnduranceOAuthConnectionChangedError):
+        return "Подключение Training Endurance изменилось. Начните проверку заново."
+    if isinstance(error, TrainingEnduranceOAuthRevokedError):
+        return (
+            "Доступ Training Endurance отозван. "
+            "Подключите аккаунт заново командой /connect."
+        )
+    if isinstance(error, TrainingEnduranceOAuthTemporaryError):
+        return "Training Endurance временно недоступен. Повторите проверку позже."
+    return "Не удалось проверить подключение Training Endurance. Попробуйте позже."
 
 
 def _oauth_status_message(status) -> str:
@@ -616,8 +701,8 @@ async def _confirm_active(
         _clear_drafts(context, profile.telegram_id, clear_current=True)
         await _reply(
             update,
-            "Training Endurance подключён. Доступ сохранён только для вашего профиля. "
-            "Откройте меню командой /menu.",
+            "✅ Training Endurance успешно подключён!",
+            _connection_menu_keyboard(context, profile, connected=True),
         )
     else:
         await _reply(
@@ -924,7 +1009,10 @@ async def _account_callback(
     query = update.callback_query
     if query is None:
         return
-    await query.answer()
+    try:
+        await query.answer()
+    except NetworkError:
+        pass
     data = query.data or ""
     if not data.startswith("ac:"):
         return

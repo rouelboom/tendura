@@ -469,7 +469,9 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
         chat_id: int | None = None,
         chat_type: str = "private",
     ):
-        message = SimpleNamespace(text=text, reply_text=AsyncMock())
+        message = SimpleNamespace(
+            text=text, photo=None, reply_text=AsyncMock(), reply_photo=AsyncMock()
+        )
         update = SimpleNamespace(
             effective_user=SimpleNamespace(id=user_id),
             effective_chat=SimpleNamespace(
@@ -489,7 +491,9 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
         chat_id: int | None = None,
         chat_type: str = "private",
     ):
-        message = SimpleNamespace(text=None, reply_text=AsyncMock())
+        message = SimpleNamespace(
+            text=None, photo=None, reply_text=AsyncMock(), reply_photo=AsyncMock()
+        )
         query = SimpleNamespace(
             data=data,
             answer=AsyncMock(),
@@ -779,7 +783,7 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(runner_token, runner_context.user_data["comment_draft"].token)
 
-    async def test_rebind_clears_both_drafts_and_prompts_menu(self) -> None:
+    async def test_rebind_clears_both_drafts_and_updates_menu(self) -> None:
         self._workout("te-runner", "runner-w1", "2026-07-22", "Кросс участника")
         runner_context = self._context(1002)
         fixed = datetime(2026, 7, 22, 9, tzinfo=timezone.utc)
@@ -799,23 +803,28 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
             update, message = self._message_update(1002)
             await connect_command(update, runner_context)
             url = _button_objects(
-                message.reply_text.await_args.kwargs["reply_markup"]
+                message.reply_photo.await_args.kwargs["reply_markup"]
             )["Открыть Training Endurance"].url
             state = parse_qs(url.split("?", 1)[1])["state"][0]
             self.assertTrue(await self.oauth.callback(state, "auth-code"))
             token = await self.oauth.pending_confirmation(self.runner.id, 1002)
             self.assertIsNotNone(token)
-            confirm_update, confirm_query = self._callback_update(
-                1002, f"ac:confirm:{token}"
-            )
-            await accounts._account_callback(confirm_update, runner_context)
+            check_update, check_query = self._callback_update(1002, "ac:check")
+            await accounts._account_callback(check_update, runner_context)
 
-        text = confirm_query.edit_message_text.await_args.args[0]
-        self.assertIn("подключён", text)
-        self.assertIn("/menu", text)
+        call = check_query.edit_message_text.await_args
+        self.assertIn("✅ Training Endurance успешно подключён!", call.args[0])
+        self.assertNotIn("/menu", call.args[0])
+        markup = call.kwargs["reply_markup"]
+        self.assertIsInstance(markup, ReplyKeyboardMarkup)
+        self.assertEqual(
+            ["Подключить TE повторно", "Проверить подключение с TE"],
+            [button.text for button in markup.keyboard[-1]],
+        )
         self.assertNotIn("feedback_draft", self.application.user_data[1002])
         self.assertNotIn("comment_draft", self.application.user_data[1002])
-        self.assertNotIn("oauth-access", text)
+        self.assertNotIn("oauth-access", call.args[0])
+        self.assertNotIn(token, call.args[0])
 
         with patch("tendura.telegram.bot.datetime") as clock:
             clock.now.side_effect = lambda tz: fixed.astimezone(tz)
@@ -897,14 +906,16 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
         owner_markup = owner_message.reply_text.await_args.kwargs["reply_markup"]
         self.assertIsInstance(owner_markup, ReplyKeyboardMarkup)
         self.assertEqual(
-            [list(row) for row in MENU_LAYOUT],
+            [list(row) for row in MENU_LAYOUT]
+            + [["Подключить TE повторно", "Проверить подключение с TE"]],
             [[button.text for button in row] for row in owner_markup.keyboard],
         )
         await _show_menu(runner_update, runner_context)
         runner_markup = runner_message.reply_text.await_args.kwargs["reply_markup"]
         self.assertIsInstance(runner_markup, ReplyKeyboardMarkup)
         self.assertEqual(
-            [list(row) for row in PARTICIPANT_MENU_LAYOUT],
+            [list(row) for row in PARTICIPANT_MENU_LAYOUT]
+            + [["Подключить TE повторно", "Проверить подключение с TE"]],
             [[button.text for button in row] for row in runner_markup.keyboard],
         )
         self.assertNotIn(
@@ -912,15 +923,37 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
             [button.text for row in runner_markup.keyboard for button in row],
         )
 
-        # /start активного подключённого профиля и /menu дают рабочее меню.
         start_update, start_message = self._message_update(1002)
         await start_command(
             start_update, runner_context, menu_handler=_show_menu
         )
         start_markup = start_message.reply_text.await_args.kwargs["reply_markup"]
         self.assertEqual(
-            [list(row) for row in PARTICIPANT_MENU_LAYOUT],
+            [list(row) for row in PARTICIPANT_MENU_LAYOUT]
+            + [["Подключить TE повторно", "Проверить подключение с TE"]],
             [[button.text for button in row] for row in start_markup.keyboard],
+        )
+
+        self.store.delete_connection(self.runner.id, PROVIDER)
+        before_update, before_message = self._message_update(1002)
+        await _show_menu(before_update, runner_context)
+        before_markup = before_message.reply_text.await_args.kwargs["reply_markup"]
+        self.assertEqual(
+            [list(row) for row in PARTICIPANT_MENU_LAYOUT]
+            + [["Подключить Training Endurance"]],
+            [[button.text for button in row] for row in before_markup.keyboard],
+        )
+        before_start_update, before_start_message = self._message_update(1002)
+        await start_command(
+            before_start_update, runner_context, menu_handler=_show_menu
+        )
+        before_start_markup = (
+            before_start_message.reply_text.await_args.kwargs["reply_markup"]
+        )
+        self.assertEqual(
+            [list(row) for row in PARTICIPANT_MENU_LAYOUT]
+            + [["Подключить Training Endurance"]],
+            [[button.text for button in row] for row in before_start_markup.keyboard],
         )
 
         # Админ-команды не предлагаются участникам в меню команд.

@@ -15,7 +15,8 @@ from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
-from telegram import InlineKeyboardMarkup
+from telegram import InlineKeyboardMarkup, ReplyKeyboardMarkup
+from telegram.error import NetworkError, TelegramError
 
 from tendura.config import Settings
 from tendura.core.profiles import ProfileStore
@@ -37,6 +38,7 @@ from tendura.telegram.accounts import (
     unblock_command,
 )
 from tendura.telegram.bot import _send_period, build_application
+from tendura.training_endurance.client import GRAPHQL_URL
 from tendura.training_endurance.oauth import (
     DISCOVERY_URL,
     PROVIDER,
@@ -51,6 +53,7 @@ REDIRECT_URI = "https://bot.example/te/callback"
 CLIENT_ID = "registered-client-1"
 KEY = b"0123456789abcdef0123456789abcdef"
 SCOPE_VALUE = " ".join(SCOPES)
+REAL_ASYNC_CLIENT = httpx.AsyncClient
 
 
 def _buttons(markup: InlineKeyboardMarkup):
@@ -167,7 +170,12 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         chat_id: int | None = None,
         chat_type: str = "private",
     ):
-        message = SimpleNamespace(text=None, reply_text=AsyncMock())
+        message = SimpleNamespace(
+            text=None,
+            photo=None,
+            reply_text=AsyncMock(),
+            reply_photo=AsyncMock(),
+        )
         update = SimpleNamespace(
             effective_user=SimpleNamespace(id=user_id),
             effective_chat=SimpleNamespace(
@@ -186,8 +194,14 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         *,
         chat_id: int | None = None,
         chat_type: str = "private",
+        photo: bool = False,
     ):
-        message = SimpleNamespace(text=None, reply_text=AsyncMock())
+        message = SimpleNamespace(
+            text=None,
+            photo=[object()] if photo else None,
+            reply_text=AsyncMock(),
+            reply_photo=AsyncMock(),
+        )
         query = SimpleNamespace(
             data=data,
             answer=AsyncMock(),
@@ -211,10 +225,12 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         call = message.reply_text.await_args
         return call.args[0], call.kwargs.get("reply_markup")
 
-    async def _callback(self, context, user_id: int, data: str):
-        update, query = self._callback_update(user_id, data)
+    async def _callback(self, context, user_id: int, data: str, *, photo: bool = False):
+        update, query = self._callback_update(user_id, data, photo=photo)
         await accounts._account_callback(update, context)
         call = query.edit_message_text.await_args
+        if call is None:
+            call = query.message.reply_text.await_args
         return call.args[0], call.kwargs.get("reply_markup"), query
 
     def _add_profile(self, telegram_id: int):
@@ -537,11 +553,19 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
 
         update, message = self._message_update(user_id=1001)
         await connect_command(update, context)
-        text, markup = message.reply_text.await_args.args[0], message.reply_text.await_args.kwargs.get("reply_markup")
+        photo_call = message.reply_photo.await_args
+        self.assertIsNotNone(photo_call)
+        text = photo_call.kwargs["caption"]
+        markup = photo_call.kwargs["reply_markup"]
+        self.assertEqual(
+            accounts.PERMISSIONS_IMAGE.read_bytes(),
+            photo_call.kwargs["photo"],
+        )
+        self.assertIn("как на фото", text)
         self.assertIn("Только чтение", text)
         self.assertIn("Чтение и запись", text)
+        self.assertIn("Разрешить", text)
         self.assertIn("Проверить подключение", text)
-        self.assertIn("повторный вход", text)
         self.assertNotIn(REDIRECT_URI, text)
         self.assertNotIn("access-", text)
         labels = _buttons(markup)
@@ -555,15 +579,11 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("не завершён", text)
 
         self.assertTrue(await oauth.callback(state, "auth-code"))
-        confirm_text, confirm_markup, _ = await self._callback(
-            context, 1001, "ac:check"
-        )
-        self.assertIn("Подтвердите подключение", confirm_text)
-        confirm_button = _buttons(confirm_markup)["Подтвердить подключение"]
-        confirm_data = confirm_button.callback_data
+        token = await oauth.pending_confirmation(first_profile.id, 1001)
+        self.assertIsNotNone(token)
+        confirm_data = f"ac:confirm:{token}"
         self.assertLessEqual(len(confirm_data.encode("utf-8")), 64)
-        token = confirm_data.rsplit(":", 1)[1]
-        self.assertNotIn(token, confirm_text)
+        self.assertNotIn(token, text)
 
         non_ascii_data = confirm_data.rsplit(":", 1)[0] + ":токен"
         text, _, _ = await self._callback(context, 1001, non_ascii_data)
@@ -597,8 +617,11 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
             self.store.load_connection(first_profile.id, PROVIDER)
         )
 
+        context.user_data["comment_draft"] = "synthetic-draft"
+        context.user_data["feedback_draft"] = "synthetic-draft"
         text, _, _ = await self._callback(context, 1001, confirm_data)
-        self.assertIn("подключён", text)
+        self.assertIn("✅ Training Endurance успешно подключён!", text)
+        self.assertEqual({}, context.user_data)
         connection = self.store.load_connection(first_profile.id, PROVIDER)
         self.assertIsNotNone(connection)
         self.assertEqual("access-1", connection.access_token)
@@ -613,9 +636,8 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
 
         update, message = self._message_update(user_id=1001)
         await connect_command(update, context)
-        second_url = _buttons(
-            message.reply_text.await_args.kwargs["reply_markup"]
-        )["Открыть Training Endurance"].url
+        second_markup = message.reply_photo.await_args.kwargs["reply_markup"]
+        second_url = _buttons(second_markup)["Открыть Training Endurance"].url
         second_state = re.search(r"[?&]state=([^&]+)", second_url).group(1)
         self.assertTrue(await oauth.callback(second_state, "auth-code"))
         text, _, _ = await self._callback(context, 1001, confirm_data)
@@ -623,15 +645,82 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             1, self.store.load_connection(first_profile.id, PROVIDER).version
         )
-        _, check_markup, _ = await self._callback(context, 1001, "ac:check")
-        second_confirm = _buttons(check_markup)[
-            "Подтвердить подключение"
-        ].callback_data
-        self.assertNotEqual(confirm_data, second_confirm)
-        text, _, _ = await self._callback(context, 1001, second_confirm)
-        self.assertIn("подключён", text)
+
+        second_token = await oauth.pending_confirmation(first_profile.id, 1001)
+        self.assertIsNotNone(second_token)
+        context.user_data["comment_draft"] = "synthetic-draft"
+        text, check_markup, query = await self._callback(
+            context, 1001, "ac:check", photo=True
+        )
+        self.assertIn("✅ Training Endurance успешно подключён!", text)
+        self.assertIsInstance(check_markup, ReplyKeyboardMarkup)
+        self.assertEqual(
+            ["Подключить TE повторно", "Проверить подключение с TE"],
+            [button.text for button in check_markup.keyboard[-1]],
+        )
+        query.edit_message_text.assert_not_awaited()
+        self.assertEqual({}, context.user_data)
+        self.assertIsNone(await oauth.pending_confirmation(first_profile.id, 1001))
         self.assertEqual(
             2, self.store.load_connection(first_profile.id, PROVIDER).version
+        )
+        text, _, _ = await self._callback(
+            context, 1001, f"ac:confirm:{second_token}"
+        )
+        self.assertIn("недействительно", text)
+        self.assertEqual(
+            2, self.store.load_connection(first_profile.id, PROVIDER).version
+        )
+
+    async def test_connect_falls_back_to_text_when_photo_fails(self) -> None:
+        self._add_profile(1001)
+        oauth = self._oauth()
+        context = self._context(oauth=oauth, user_id=1001)
+        update, message = self._message_update(user_id=1001)
+        message.reply_photo = AsyncMock(side_effect=TelegramError("photo error"))
+        await connect_command(update, context)
+        call = message.reply_text.await_args
+        self.assertIsNotNone(call)
+        self.assertIn("как на фото", call.args[0])
+        labels = _buttons(call.kwargs["reply_markup"])
+        self.assertIn("Открыть Training Endurance", labels)
+        self.assertEqual("ac:check", labels["Проверить подключение"].callback_data)
+        profile = self.store.get_profile_by_telegram_id(1001)
+        self.assertEqual("pending", (await oauth.status(profile.id)).state)
+
+        update, message = self._message_update(user_id=1001)
+        message.reply_photo = AsyncMock(side_effect=TelegramError("photo error"))
+        message.reply_text = AsyncMock(side_effect=TelegramError("text error"))
+        await connect_command(update, context)
+        self.assertEqual("cancelled", (await oauth.status(profile.id)).state)
+
+    async def test_check_callback_network_error_still_confirms(self) -> None:
+        profile = self._add_profile(1001)
+        oauth = self._oauth()
+        context = self._context(oauth=oauth, user_id=1001)
+        update, message = self._message_update(user_id=1001)
+        await connect_command(update, context)
+        authorize_url = _buttons(
+            message.reply_photo.await_args.kwargs["reply_markup"]
+        )["Открыть Training Endurance"].url
+        state = re.search(r"[?&]state=([^&]+)", authorize_url).group(1)
+        self.assertTrue(await oauth.callback(state, "auth-code"))
+
+        update, query = self._callback_update(1001, "ac:check")
+        query.answer = AsyncMock(side_effect=NetworkError("connect error"))
+        await accounts._account_callback(update, context)
+        call = query.edit_message_text.await_args
+        self.assertIsNotNone(call)
+        self.assertIn("✅ Training Endurance успешно подключён!", call.args[0])
+        markup = call.kwargs.get("reply_markup")
+        self.assertIsInstance(markup, ReplyKeyboardMarkup)
+        self.assertEqual(
+            ["Подключить TE повторно", "Проверить подключение с TE"],
+            [button.text for button in markup.keyboard[-1]],
+        )
+        self.assertEqual(1, self.token_requests)
+        self.assertIsNotNone(
+            self.store.load_connection(profile.id, PROVIDER)
         )
 
     async def test_oauth_denial_and_failed_check_do_not_show_secrets(self) -> None:
@@ -641,7 +730,7 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         update, message = self._message_update(user_id=1001)
         await connect_command(update, context)
         authorize_url = _buttons(
-            message.reply_text.await_args.kwargs["reply_markup"]
+            message.reply_photo.await_args.kwargs["reply_markup"]
         )["Открыть Training Endurance"].url
         state = re.search(r"[?&]state=([^&]+)", authorize_url).group(1)
         self.assertFalse(await oauth.callback(state, None))
@@ -677,7 +766,7 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         update, message = self._message_update(user_id=1001)
         await connect_command(update, context)
         second_url = _buttons(
-            message.reply_text.await_args.kwargs["reply_markup"]
+            message.reply_photo.await_args.kwargs["reply_markup"]
         )["Открыть Training Endurance"].url
         second_state = re.search(r"[?&]state=([^&]+)", second_url).group(1)
         self.assertFalse(await oauth.callback(second_state, "code"))
@@ -685,6 +774,77 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Не удалось", failed_text)
         for secret in ("synthetic-private-access", "synthetic-private-refresh"):
             self.assertNotIn(secret, failed_text)
+
+    async def test_check_connected_reads_te_profile_and_hides_errors(self) -> None:
+        profile = self._add_profile(1001)
+        self.store.save_connection(
+            profile.id,
+            PROVIDER,
+            "te-user-1",
+            access_token="synthetic-access-check",
+            refresh_token="synthetic-refresh-check",
+            expires_at=self.now + 3600.0,
+            scopes=SCOPES,
+        )
+        oauth = self._oauth()
+        context = self._context(oauth=oauth, user_id=1001)
+        requests: list[httpx.Request] = []
+        me_id = {"value": "te-user-1"}
+        fail = {"value": False}
+
+        def handler(request: httpx.Request):
+            if request.method == "POST" and str(request.url) == GRAPHQL_URL:
+                requests.append(request)
+                if fail["value"]:
+                    return httpx.Response(500, request=request)
+                return httpx.Response(
+                    200,
+                    json={"data": {"userInfo": {"id": me_id["value"]}}},
+                    request=request,
+                )
+            return self._default_http(request)
+
+        self.http_handler = handler
+
+        def factory(*args, **kwargs):
+            return REAL_ASYNC_CLIENT(
+                transport=httpx.MockTransport(self._http), trust_env=False
+            )
+
+        with patch(
+            "tendura.training_endurance.client.httpx.AsyncClient",
+            side_effect=factory,
+        ):
+            text, markup, _ = await self._callback(context, 1001, "ac:check")
+            self.assertEqual("Training Endurance подключён.", text)
+            self.assertIsInstance(markup, ReplyKeyboardMarkup)
+            self.assertEqual(
+                ["Подключить TE повторно", "Проверить подключение с TE"],
+                [button.text for button in markup.keyboard[-1]],
+            )
+            self.assertEqual(1, len(requests))
+            self.assertEqual(
+                "Bearer synthetic-access-check",
+                requests[0].headers.get("authorization"),
+            )
+            self.assertIn("userInfo", requests[0].content.decode())
+
+            me_id["value"] = "foreign-te-user"
+            text, _, _ = await self._callback(context, 1001, "ac:check")
+            self.assertIn("не совпадает", text)
+            for value in (
+                "te-user-1",
+                "foreign-te-user",
+                "synthetic-access-check",
+                "synthetic-refresh-check",
+            ):
+                self.assertNotIn(value, text)
+
+            fail["value"] = True
+            text, _, _ = await self._callback(context, 1001, "ac:check")
+            self.assertIn("Не удалось проверить подключение", text)
+            for value in ("synthetic-access-check", "synthetic-refresh-check"):
+                self.assertNotIn(value, text)
 
     async def test_block_cancels_attempt_clears_drafts_and_blocks_access(self) -> None:
         profile = self._add_profile(1001)

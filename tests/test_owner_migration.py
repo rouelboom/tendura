@@ -19,7 +19,7 @@ from tendura.core.notification_state import NotificationState
 from tendura.core.profiles import ProfileStore, SCHEMA_VERSION
 from tendura.telegram import accounts
 from tendura.telegram.accounts import start_command
-from tendura.telegram.bot import build_application
+from tendura.telegram.bot import MENU_LAYOUT, _show_menu, build_application
 from tendura.telegram.notifications import DAILY_KIND
 from tendura.training_endurance.client import GRAPHQL_URL
 from tendura.training_endurance.oauth import (
@@ -332,15 +332,16 @@ class OwnerMigrationTest(unittest.IsolatedAsyncioTestCase):
                 ),
             ),
         )
-        menu = AsyncMock()
         update, message = self._message_update(OWNER_TELEGRAM_ID)
-        await start_command(update, context, menu_handler=menu)
-        menu.assert_not_awaited()
+        await start_command(update, context, menu_handler=_show_menu)
         text = message.reply_text.await_args.args[0]
         markup = message.reply_text.await_args.kwargs.get("reply_markup")
-        self.assertIn("Профиль Tendura", text)
-        self.assertIn("Подключить Training Endurance", _buttons(markup))
-        self.assertEqual("ac:connect", _buttons(markup)["Подключить Training Endurance"])
+        self.assertIn("Выберите действие", text)
+        self.assertEqual(
+            [list(row) for row in MENU_LAYOUT]
+            + [["Подключить Training Endurance"]],
+            [[button.text for button in row] for row in markup.keyboard],
+        )
 
         store.save_connection(
             owner.id,
@@ -351,9 +352,14 @@ class OwnerMigrationTest(unittest.IsolatedAsyncioTestCase):
             expires_at=time.time() + 3600,
             scopes=SCOPES,
         )
-        update, _ = self._message_update(OWNER_TELEGRAM_ID)
-        await start_command(update, context, menu_handler=menu)
-        menu.assert_awaited_once_with(update, context)
+        update, message = self._message_update(OWNER_TELEGRAM_ID)
+        await start_command(update, context, menu_handler=_show_menu)
+        markup = message.reply_text.await_args.kwargs.get("reply_markup")
+        self.assertEqual(
+            [list(row) for row in MENU_LAYOUT]
+            + [["Подключить TE повторно", "Проверить подключение с TE"]],
+            [[button.text for button in row] for row in markup.keyboard],
+        )
 
     async def test_owner_legacy_external_id_match_requires_confirmation(self) -> None:
         settings = self._settings(

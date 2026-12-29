@@ -51,7 +51,17 @@ from tendura.core.models import Workout
 from tendura.core.notification_state import NotificationState
 from tendura.telegram.accounts import (
     ACCOUNT_COMMANDS,
+    CHECK_LABEL,
+    CONNECT_LABEL,
+    MENU_CONNECTION_LABELS,
+    MENU_LAYOUT,
     PARTICIPANT_ACCOUNT_COMMANDS,
+    PARTICIPANT_MENU_LAYOUT,
+    RECONNECT_LABEL,
+    check_command,
+    connect_command,
+    connection_connected,
+    menu_keyboard,
     setup_accounts,
 )
 from tendura.telegram.formatting import format_workouts
@@ -84,16 +94,9 @@ PARTICIPANT_BOT_COMMANDS = tuple(
 )
 
 WORKOUT_WINDOW_DAYS = 7
-
-MENU_LAYOUT = (
-    ("Сегодня", "Завтра", "Неделя"),
-    ("Самочувствие и нагрузка",),
-    ("Отчёт из COROS", "Написать отчёт"),
-)
-PARTICIPANT_MENU_LAYOUT = (
-    ("Сегодня", "Завтра", "Неделя"),
-    ("Самочувствие и нагрузка",),
-    ("Написать отчёт",),
+MENU_TEXT_LABELS = (
+    tuple(label for row in MENU_LAYOUT for label in row)
+    + MENU_CONNECTION_LABELS
 )
 
 
@@ -170,9 +173,7 @@ def build_application(settings: Settings) -> Application:
         application.post_shutdown = _shutdown_callback
     application.add_handler(CommandHandler(("start", "menu"), _show_menu))
     application.add_handler(
-        MessageHandler(
-            filters.Text([label for row in MENU_LAYOUT for label in row]), _menu_button
-        )
+        MessageHandler(filters.Text(MENU_TEXT_LABELS), _menu_button)
     )
     application.add_handler(CommandHandler(("today", "t"), _today))
     application.add_handler(CommandHandler(("tomorrow", "tm"), _tomorrow))
@@ -464,7 +465,6 @@ async def _coros_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def _show_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     settings = context.application.bot_data["settings"]
-    layout = MENU_LAYOUT
     if _oauth_enabled(settings):
         user = update.effective_user
         message = update.effective_message
@@ -473,17 +473,32 @@ async def _show_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         if not _private_chat(update):
             await message.reply_text("Откройте личный чат с ботом.")
             return
-        if user.id != settings.allowed_telegram_id:
-            if _active_profile(context, user.id) is None:
-                await message.reply_text("Доступ к Tendura не разрешён.")
-                return
-            layout = PARTICIPANT_MENU_LAYOUT
-    elif not await _allowed(update, context):
+        profile = _active_profile(context, user.id)
+        if user.id != settings.allowed_telegram_id and profile is None:
+            await message.reply_text("Доступ к Tendura не разрешён.")
+            return
+        oauth = context.application.bot_data.get("te_oauth")
+        connected = bool(
+            profile is not None
+            and oauth is not None
+            and connection_connected(await oauth.status(profile.id))
+        )
+        await message.reply_text(
+            "Выберите действие кнопкой ниже.",
+            reply_markup=menu_keyboard(
+                owner=user.id == settings.allowed_telegram_id,
+                connected=connected,
+            ),
+        )
+        return
+    if not await _allowed(update, context):
         return
     await update.effective_message.reply_text(
         "Выберите действие кнопкой ниже.",
         reply_markup=ReplyKeyboardMarkup(
-            [list(row) for row in layout], resize_keyboard=True, is_persistent=True
+            [list(row) for row in MENU_LAYOUT],
+            resize_keyboard=True,
+            is_persistent=True,
         ),
     )
 
@@ -496,6 +511,9 @@ async def _menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "Самочувствие и нагрузка": _prepare_feedback,
         "Отчёт из COROS": _comment_coros,
         "Написать отчёт": _prepare_comment,
+        CONNECT_LABEL: connect_command,
+        RECONNECT_LABEL: connect_command,
+        CHECK_LABEL: check_command,
     }
     handler = handlers.get(update.effective_message.text or "")
     if handler is not None:

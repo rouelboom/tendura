@@ -15,7 +15,11 @@ from tendura.config import Settings
 from tendura.telegram.accounts import ACCOUNT_COMMANDS, _account_callback
 from tendura.telegram.bot import (
     BOT_COMMANDS,
+    CHECK_LABEL,
+    CONNECT_LABEL,
+    MENU_CONNECTION_LABELS,
     MENU_LAYOUT,
+    RECONNECT_LABEL,
     _menu_button,
     _set_commands,
     _show_menu,
@@ -122,6 +126,8 @@ class BotCommandsTest(unittest.TestCase):
         self.assertLessEqual({"start", "menu"}, commands)
         self.assertLess(menu_index, text_index)
         for label in (label for row in MENU_LAYOUT for label in row):
+            self.assertTrue(handlers[menu_index].check_update(_message_update(label)), label)
+        for label in MENU_CONNECTION_LABELS:
             self.assertTrue(handlers[menu_index].check_update(_message_update(label)), label)
 
     def test_polling_opens_fresh_connection_through_proxy(self) -> None:
@@ -267,6 +273,15 @@ class MenuTest(unittest.IsolatedAsyncioTestCase):
                 self.message.text = label
                 await _menu_button(self.update, self.context)
                 handler.assert_awaited_once_with(self.update, self.context)
+        for label in (CONNECT_LABEL, RECONNECT_LABEL):
+            with patch("tendura.telegram.bot.connect_command", new_callable=AsyncMock) as handler:
+                self.message.text = label
+                await _menu_button(self.update, self.context)
+                handler.assert_awaited_once_with(self.update, self.context)
+        with patch("tendura.telegram.bot.check_command", new_callable=AsyncMock) as handler:
+            self.message.text = CHECK_LABEL
+            await _menu_button(self.update, self.context)
+            handler.assert_awaited_once_with(self.update, self.context)
 
 
 class CallbackLifecycleTest(unittest.IsolatedAsyncioTestCase):

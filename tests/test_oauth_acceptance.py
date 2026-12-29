@@ -310,7 +310,9 @@ class OAuthAcceptanceTest(unittest.IsolatedAsyncioTestCase):
         )
 
     def _message_update(self, user_id: int):
-        message = SimpleNamespace(text=None, reply_text=AsyncMock())
+        message = SimpleNamespace(
+            text=None, photo=None, reply_text=AsyncMock(), reply_photo=AsyncMock()
+        )
         update = SimpleNamespace(
             effective_user=SimpleNamespace(id=user_id),
             effective_chat=SimpleNamespace(id=user_id, type="private"),
@@ -391,7 +393,13 @@ class OAuthAcceptanceTest(unittest.IsolatedAsyncioTestCase):
         return token
 
     async def _login(self, app, server, user_id: int, athlete: str):
-        text, markup = await self._command(connect_command, user_id, app)
+        update, message = self._message_update(user_id)
+        await connect_command(update, self._context(app, user_id))
+        photo_call = message.reply_photo.await_args
+        self.assertIsNotNone(photo_call)
+        text = photo_call.kwargs["caption"]
+        markup = photo_call.kwargs["reply_markup"]
+        self.assertTrue(photo_call.kwargs["photo"].startswith(b"\x89PNG"))
         self.assertIn("Только чтение", text)
         self.assertIn("Чтение и запись", text)
         button = self._buttons(markup)["Открыть Training Endurance"]
@@ -437,13 +445,11 @@ class OAuthAcceptanceTest(unittest.IsolatedAsyncioTestCase):
         check_text, check_markup = await self._callback(
             user_id, app, "ac:check"
         )
-        self.assertIn("Подтвердите подключение", check_text)
-        confirm_data = self._buttons(check_markup)[
-            "Подтвердить подключение"
-        ].callback_data
-        self.secrets.add(confirm_data.rsplit(":", 1)[1])
-        done_text, _ = await self._callback(user_id, app, confirm_data)
-        self.assertIn("Training Endurance подключён", done_text)
+        self.assertIn("✅ Training Endurance успешно подключён!", check_text)
+        self.assertEqual(
+            ["Подключить TE повторно", "Проверить подключение с TE"],
+            [button.text for button in check_markup.keyboard[-1]],
+        )
         connection = self._store(app).load_connection(profile.id, PROVIDER)
         self.assertIsNotNone(connection)
         self.assertEqual(athlete, connection.external_id)
