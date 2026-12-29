@@ -14,9 +14,18 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _KEY_SIZE = 32
 _NONCE_SIZE = 12
+
+_CONNECTION_VERSIONS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS connection_versions (
+    profile_id INTEGER NOT NULL REFERENCES profiles(id),
+    provider TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    PRIMARY KEY (profile_id, provider)
+)
+"""
 
 _SCHEMA = (
     """
@@ -50,6 +59,7 @@ _SCHEMA = (
         UNIQUE (provider, external_id)
     )
     """,
+    _CONNECTION_VERSIONS_SCHEMA,
     """
     CREATE TABLE IF NOT EXISTS invitation_hashes (
         token_hash TEXT PRIMARY KEY
@@ -161,6 +171,12 @@ class ProfileStore:
                 "FROM connections WHERE profile_id = ? AND provider = ?",
                 (profile_id, provider),
             ).fetchone()
+            counter_row = connection.execute(
+                "SELECT version FROM connection_versions "
+                "WHERE profile_id = ? AND provider = ?",
+                (profile_id, provider),
+            ).fetchone()
+            last_version = counter_row[0] if counter_row is not None else 0
             if row is None:
                 existing = connection.execute(
                     "SELECT profile_id, provider, external_id, nonce, ciphertext "
@@ -183,7 +199,7 @@ class ProfileStore:
                         existing_nonce,
                         existing_ciphertext,
                     )
-                version = 1
+                version = last_version + 1
             else:
                 stored_external_id, stored_version, nonce, ciphertext = row
                 _decrypt_tokens(
@@ -195,7 +211,7 @@ class ProfileStore:
                     nonce,
                     ciphertext,
                 )
-                version = stored_version + 1
+                version = max(stored_version, last_version) + 1
             nonce, ciphertext = _encrypt_tokens(
                 self._key,
                 self._key_version,
@@ -237,6 +253,12 @@ class ProfileStore:
                         provider,
                     ),
                 )
+            connection.execute(
+                "INSERT INTO connection_versions (profile_id, provider, version) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(profile_id, provider) DO UPDATE SET version = excluded.version",
+                (profile_id, provider, version),
+            )
         return Connection(
             profile_id=profile_id,
             provider=provider,
@@ -288,6 +310,7 @@ class ProfileStore:
         access_token: str,
         refresh_token: str,
         expires_at: float,
+        expected_version: int | None = None,
     ) -> Connection:
         with self._connection() as connection, _transaction(connection):
             row = connection.execute(
@@ -311,6 +334,8 @@ class ProfileStore:
             )
             if stored_external_id != external_id:
                 raise ValueError("Внешний ID не совпадает с сохранённой привязкой")
+            if expected_version is not None and version != expected_version:
+                raise ValueError("Версия подключения устарела")
             nonce, ciphertext = _encrypt_tokens(
                 self._key,
                 self._key_version,
@@ -335,6 +360,27 @@ class ProfileStore:
             access_token=access_token,
             refresh_token=refresh_token,
         )
+
+    def delete_connection(
+        self,
+        profile_id: int,
+        provider: str,
+        *,
+        expected_version: int | None = None,
+    ) -> bool:
+        with self._connection() as connection, _transaction(connection):
+            if expected_version is None:
+                cursor = connection.execute(
+                    "DELETE FROM connections WHERE profile_id = ? AND provider = ?",
+                    (profile_id, provider),
+                )
+            else:
+                cursor = connection.execute(
+                    "DELETE FROM connections "
+                    "WHERE profile_id = ? AND provider = ? AND version = ?",
+                    (profile_id, provider, expected_version),
+                )
+            return cursor.rowcount > 0
 
     def change_key(self, new_key: bytes, new_key_version: int) -> None:
         key = _validate_key(new_key)
@@ -398,7 +444,7 @@ class ProfileStore:
         version = _schema_version(connection)
         if version == SCHEMA_VERSION:
             return
-        if version is not None:
+        if version is not None and version != 1:
             raise RuntimeError(f"Неподдерживаемая версия схемы хранилища: {version}")
         connection.execute("BEGIN IMMEDIATE")
         try:
@@ -408,6 +454,17 @@ class ProfileStore:
                     connection.execute(statement)
                 connection.execute(
                     "INSERT INTO schema_version (id, version) VALUES (1, ?)",
+                    (SCHEMA_VERSION,),
+                )
+            elif version == 1:
+                connection.execute(_CONNECTION_VERSIONS_SCHEMA)
+                connection.execute(
+                    "INSERT OR IGNORE INTO connection_versions "
+                    "(profile_id, provider, version) "
+                    "SELECT profile_id, provider, version FROM connections"
+                )
+                connection.execute(
+                    "UPDATE schema_version SET version = ? WHERE id = 1",
                     (SCHEMA_VERSION,),
                 )
             elif version != SCHEMA_VERSION:

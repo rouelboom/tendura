@@ -20,6 +20,10 @@ SCOPES = frozenset({"mcp.tools", "offline_access"})
 SESSION_SECONDS = 600
 OAUTH_EXCHANGE_TIMEOUT = 90
 CALLBACK_CLOSE_TIMEOUT = 5
+DEFAULT_CALLBACK_RESULT = (
+    "Обработка завершена. Вернитесь в личный чат Telegram и отправьте "
+    "/coros_status, чтобы узнать результат."
+)
 
 
 class CorosOAuth:
@@ -160,10 +164,21 @@ class CorosOAuth:
 
 
 class CallbackServer:
-    def __init__(self, oauth: CorosOAuth, port: int):
+    def __init__(
+        self,
+        oauth: CorosOAuth,
+        port: int,
+        *,
+        result_message: str | None = None,
+    ):
         self.oauth = oauth
         self.port = port
         self.path = urlsplit(oauth.redirect_uri).path
+        self.result_message = (
+            result_message
+            if result_message is not None
+            else getattr(oauth, "result_message", DEFAULT_CALLBACK_RESULT)
+        )
         self.server = None
         self._handlers = {}
         self._closing = False
@@ -239,7 +254,7 @@ class CallbackServer:
             # Ни результат обмена, ни параметры запроса не отражаются в ответе.
             headers = b"Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n"
             if result_page:
-                body = "Обработка завершена. Вернитесь в личный чат Telegram и отправьте /coros_status, чтобы узнать результат.".encode()
+                body = self.result_message.encode()
                 writer.write(b"HTTP/1.1 200 OK\r\n" + headers + b"Content-Type: text/plain; charset=utf-8\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
             else:
                 writer.write(b"HTTP/1.1 303 See Other\r\n" + headers + b"Location: " + (self.path + "/result").encode("ascii") + b"\r\nContent-Length: 0\r\n\r\n")

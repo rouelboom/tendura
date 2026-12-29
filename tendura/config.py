@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import base64
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import time
 from pathlib import Path
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 class ConfigurationError(ValueError):
     """Конфигурация не позволяет безопасно запустить приложение."""
+
+
+@dataclass(frozen=True)
+class TeOAuthSettings:
+    client_id: str
+    redirect_uri: str
+    callback_port: int
+    key: bytes = field(repr=False)
+    key_version: int
 
 
 @dataclass(frozen=True)
@@ -30,6 +40,7 @@ class Settings:
     allowed_yandex_user_id: str | None
     coros_redirect_uri: str | None = None
     coros_callback_port: int | None = None
+    te_oauth: TeOAuthSettings | None = None
 
     @classmethod
     def from_environ(cls, environ: dict[str, str] | None = None) -> "Settings":
@@ -53,6 +64,7 @@ class Settings:
             ),
             coros_redirect_uri=_optional(values, "TENDURA_COROS_REDIRECT_URI"),
             coros_callback_port=_optional_int(values, "TENDURA_COROS_CALLBACK_PORT"),
+            te_oauth=_te_oauth_settings(values),
         )
 
     def validate_runtime(self) -> None:
@@ -76,18 +88,11 @@ class Settings:
     def validate_coros_callback(self) -> None:
         if self.coros_redirect_uri is None and self.coros_callback_port is None:
             return
-        try:
-            uri = urlsplit(self.coros_redirect_uri or "")
-            valid = (uri.scheme == "https" and bool(uri.hostname) and uri.username is None
-                     and uri.password is None and uri.port != 0 and uri.path.startswith("/")
-                     and uri.path != "/" and not uri.path.startswith("//") and uri.path.isascii()
-                     and not any(c in self.coros_redirect_uri for c in "?#\\")
-                     and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in self.coros_redirect_uri or "")
-                     and self.coros_callback_port is not None
-                     and 1 <= self.coros_callback_port <= 65535)
-        except ValueError:
-            valid = False
-        if not valid:
+        if not (
+            _valid_callback_uri(self.coros_redirect_uri or "")
+            and self.coros_callback_port is not None
+            and 1 <= self.coros_callback_port <= 65535
+        ):
             raise ConfigurationError("Некорректная конфигурация callback COROS")
 
     def validate_alice(self) -> None:
@@ -106,6 +111,87 @@ class Settings:
             raise ConfigurationError(
                 "Нужен TENDURA_TRAINING_ENDURANCE_SESSION или TENDURA_TRAINING_ENDURANCE_COOKIE"
             )
+
+
+def _valid_callback_uri(value: str) -> bool:
+    try:
+        uri = urlsplit(value)
+        return (
+            uri.scheme == "https"
+            and bool(uri.hostname)
+            and uri.username is None
+            and uri.password is None
+            and uri.port != 0
+            and uri.path.startswith("/")
+            and uri.path != "/"
+            and not uri.path.startswith("//")
+            and uri.path.isascii()
+            and not any(c in value for c in "?#\\")
+            and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value)
+        )
+    except ValueError:
+        return False
+
+
+def _te_oauth_settings(
+    values: dict[str, str] | os._Environ[str],
+) -> TeOAuthSettings | None:
+    names = (
+        "TENDURA_TE_OAUTH_CLIENT_ID",
+        "TENDURA_TE_OAUTH_REDIRECT_URI",
+        "TENDURA_TE_OAUTH_CALLBACK_PORT",
+        "TENDURA_TE_OAUTH_KEY",
+        "TENDURA_TE_OAUTH_KEY_VERSION",
+    )
+    raw = {name: _optional(values, name) for name in names}
+    if all(value is None for value in raw.values()):
+        return None
+    missing = [name for name in names if raw[name] is None]
+    if missing:
+        raise ConfigurationError("Не заданы переменные: " + ", ".join(missing))
+    client_id = raw["TENDURA_TE_OAUTH_CLIENT_ID"] or ""
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in client_id):
+        raise ConfigurationError("Некорректный TENDURA_TE_OAUTH_CLIENT_ID")
+    redirect_uri = raw["TENDURA_TE_OAUTH_REDIRECT_URI"] or ""
+    if not _valid_callback_uri(redirect_uri):
+        raise ConfigurationError("Некорректная конфигурация callback Training Endurance")
+    try:
+        callback_port = int(raw["TENDURA_TE_OAUTH_CALLBACK_PORT"] or "")
+    except ValueError as error:
+        raise ConfigurationError(
+            "TENDURA_TE_OAUTH_CALLBACK_PORT должен быть целым числом"
+        ) from error
+    if not 1 <= callback_port <= 65535:
+        raise ConfigurationError(
+            "TENDURA_TE_OAUTH_CALLBACK_PORT должен быть в диапазоне 1–65535"
+        )
+    try:
+        key = base64.b64decode(raw["TENDURA_TE_OAUTH_KEY"] or "", validate=True)
+    except ValueError:
+        raise ConfigurationError(
+            "TENDURA_TE_OAUTH_KEY должен быть base64 для 32 байт"
+        ) from None
+    if len(key) != 32:
+        raise ConfigurationError(
+            "TENDURA_TE_OAUTH_KEY должен быть base64 для 32 байт"
+        )
+    try:
+        key_version = int(raw["TENDURA_TE_OAUTH_KEY_VERSION"] or "")
+    except ValueError as error:
+        raise ConfigurationError(
+            "TENDURA_TE_OAUTH_KEY_VERSION должен быть целым числом"
+        ) from error
+    if key_version < 1:
+        raise ConfigurationError(
+            "TENDURA_TE_OAUTH_KEY_VERSION должен быть положительным целым числом"
+        )
+    return TeOAuthSettings(
+        client_id=client_id,
+        redirect_uri=redirect_uri,
+        callback_port=callback_port,
+        key=key,
+        key_version=key_version,
+    )
 
 
 def _optional(values: dict[str, str] | os._Environ[str], name: str) -> str | None:

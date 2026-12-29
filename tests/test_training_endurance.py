@@ -8,7 +8,10 @@ import httpx
 
 from tendura.core.models import Workout
 from tendura.training_endurance.client import (
+    GET_ME_QUERY,
+    GRAPHQL_URL,
     TrainingEnduranceClient,
+    TrainingEnduranceError,
     workouts_from_response,
 )
 
@@ -163,3 +166,106 @@ class UpdateFeedbackTest(unittest.IsolatedAsyncioTestCase):
             await client.update_feedback(
                 self.workout, feeling_score=65, exertion_score=11
             )
+
+
+class BearerModeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_bearer_uses_only_authorization_on_fixed_graphql_url(self) -> None:
+        requests = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(
+                200,
+                json={"data": {"userInfo": {"id": "athlete-from-me"}}},
+                request=request,
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = TrainingEnduranceClient(bearer_token="bearer-secret", client=http)
+            user_id = await client.current_user_id()
+
+        self.assertEqual("athlete-from-me", user_id)
+        self.assertEqual(1, len(requests))
+        request = requests[0]
+        self.assertEqual(GRAPHQL_URL, str(request.url))
+        self.assertEqual("Bearer bearer-secret", request.headers["authorization"])
+        self.assertNotIn("x-session-token", request.headers)
+        self.assertNotIn("cookie", request.headers)
+        self.assertEqual({"query": GET_ME_QUERY}, json.loads(request.content))
+
+    async def test_bearer_rejects_mixed_credentials_and_bad_user_response(self) -> None:
+        with self.assertRaises(ValueError):
+            TrainingEnduranceClient("session", bearer_token="bearer")
+        with self.assertRaises(ValueError):
+            TrainingEnduranceClient(cookie="Cookie: old", bearer_token="bearer")
+        with self.assertRaises(ValueError):
+            TrainingEnduranceClient(bearer_token="")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"data": {"userInfo": {}}},
+                request=request,
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = TrainingEnduranceClient(bearer_token="bearer", client=http)
+            with self.assertRaises(TrainingEnduranceError):
+                await client.current_user_id()
+
+    async def test_legacy_session_and_cookie_headers_remain(self) -> None:
+        requests = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(
+                200,
+                json={"data": {"userInfo": {"id": "owner"}}},
+                request=request,
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = TrainingEnduranceClient(
+                "owner-session",
+                cookie="ory_kratos_session=owner",
+                client=http,
+            )
+            self.assertEqual("owner", await client.current_user_id())
+
+        self.assertEqual("owner-session", requests[0].headers["x-session-token"])
+        self.assertEqual("ory_kratos_session=owner", requests[0].headers["cookie"])
+        self.assertNotIn("authorization", requests[0].headers)
+
+
+class BearerWriteTimeoutTest(unittest.IsolatedAsyncioTestCase):
+    async def test_mutation_timeout_is_not_retried(self) -> None:
+        workout = Workout(
+            id="workout-1",
+            date=date(2026, 7, 22),
+            user_id="athlete-1",
+            title="Кросс",
+            workout_type="RUNNING",
+            calculation_method=None,
+            displayed_zones=None,
+            description=None,
+            pre_activity_comment=None,
+            duration_seconds=None,
+            distance_meters=None,
+            post_activity_comment=None,
+            sort=1,
+        )
+        calls = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            raise httpx.ReadTimeout("write timeout")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = TrainingEnduranceClient(bearer_token="bearer", client=http)
+            with self.assertRaises(TrainingEnduranceError) as raised:
+                await client.update_feedback(
+                    workout, feeling_score=65, exertion_score=5
+                )
+
+        self.assertEqual(1, len(calls))
+        self.assertNotIn("bearer", str(raised.exception))

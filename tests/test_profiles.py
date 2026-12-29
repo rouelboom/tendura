@@ -652,6 +652,126 @@ class ProfileStoreTest(unittest.TestCase):
             self.store.save_invitation_token(invitation_token)
 
 
+    def test_delete_connection_changes_version_and_erases_tokens(self) -> None:
+        profile = self.create_profile()
+        original = self.save_connection(profile.id, "training_endurance", "te-1")
+        self.assertEqual(1, original.version)
+
+        self.assertTrue(
+            self.store.delete_connection(profile.id, "training_endurance")
+        )
+        self.assertIsNone(
+            self.store.load_connection(profile.id, "training_endurance")
+        )
+        self.assertEqual(
+            [],
+            _fetchall(
+                self.path,
+                "SELECT profile_id FROM connections "
+                "WHERE profile_id = ? AND provider = ?",
+                (profile.id, "training_endurance"),
+            ),
+        )
+        reconnected = self.save_connection(
+            profile.id,
+            "training_endurance",
+            "te-1",
+            access_token=ACCESS_TOKEN_2,
+            refresh_token=REFRESH_TOKEN_2,
+        )
+        self.assertEqual(2, reconnected.version)
+        self.assertNotEqual(original.version, reconnected.version)
+        self.assertEqual(
+            reconnected,
+            self.store.load_connection(profile.id, "training_endurance"),
+        )
+
+        self.assertFalse(
+            self.store.delete_connection(
+                profile.id,
+                "training_endurance",
+                expected_version=1,
+            )
+        )
+        self.assertEqual(
+            reconnected,
+            self.store.load_connection(profile.id, "training_endurance"),
+        )
+        with self.assertRaises(ValueError):
+            self.store.rotate_connection_tokens(
+                profile.id,
+                "training_endurance",
+                "te-1",
+                access_token=ACCESS_TOKEN_3,
+                refresh_token=REFRESH_TOKEN_3,
+                expires_at=3000.0,
+                expected_version=1,
+            )
+        self.assertEqual(
+            reconnected,
+            self.store.load_connection(profile.id, "training_endurance"),
+        )
+        rotated = self.store.rotate_connection_tokens(
+            profile.id,
+            "training_endurance",
+            "te-1",
+            access_token=ACCESS_TOKEN_3,
+            refresh_token=REFRESH_TOKEN_3,
+            expires_at=3000.0,
+            expected_version=2,
+        )
+        self.assertEqual(2, rotated.version)
+        self.assertTrue(
+            self.store.delete_connection(
+                profile.id,
+                "training_endurance",
+                expected_version=2,
+            )
+        )
+        third = self.save_connection(
+            profile.id,
+            "training_endurance",
+            "te-1",
+            access_token=ACCESS_TOKEN_2,
+            refresh_token=REFRESH_TOKEN_2,
+        )
+        self.assertEqual(3, third.version)
+
+    def test_migrates_schema_one_and_preserves_binding_version(self) -> None:
+        profile = self.create_profile()
+        self.save_connection(profile.id, "training_endurance", "te-1")
+        _execute(self.path, "DROP TABLE connection_versions")
+        _execute(self.path, "UPDATE schema_version SET version = 1 WHERE id = 1")
+
+        migrated = ProfileStore(self.path, key=KEY, key_version=1)
+        connection = migrated.load_connection(profile.id, "training_endurance")
+        self.assertEqual(1, connection.version)
+        self.assertEqual(
+            [(1, SCHEMA_VERSION)],
+            _fetchall(self.path, "SELECT id, version FROM schema_version"),
+        )
+        self.assertEqual(
+            [(1, "training_endurance", 1)],
+            _fetchall(
+                self.path,
+                "SELECT profile_id, provider, version FROM connection_versions",
+            ),
+        )
+        self.assertTrue(
+            migrated.delete_connection(profile.id, "training_endurance")
+        )
+        reconnected = migrated.save_connection(
+            profile.id,
+            "training_endurance",
+            "te-1",
+            access_token=ACCESS_TOKEN_2,
+            refresh_token=REFRESH_TOKEN_2,
+            expires_at=2000.0,
+            scopes=SCOPES,
+        )
+        self.assertEqual(2, reconnected.version)
+
+
 def _fetchall(path: Path, query: str, params: tuple = ()) -> list[tuple]:
     with closing(sqlite3.connect(path)) as connection:
         return connection.execute(query, params).fetchall()

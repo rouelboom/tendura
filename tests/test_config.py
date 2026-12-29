@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import unittest
 
 from tendura.config import ConfigurationError, Settings
@@ -16,6 +17,7 @@ class SettingsTest(unittest.TestCase):
         self.assertIsNone(settings.alice_skill_id)
         self.assertIsNone(settings.allowed_yandex_user_id)
         self.assertIsNone(settings.telegram_proxy)
+        self.assertIsNone(settings.te_oauth)
 
     def test_runtime_requires_all_credentials(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "TENDURA_TELEGRAM_TOKEN"):
@@ -74,3 +76,98 @@ class SettingsTest(unittest.TestCase):
         settings.validate_alice()
         self.assertEqual("skill-id", settings.alice_skill_id)
         self.assertEqual("yandex-user-id", settings.allowed_yandex_user_id)
+
+
+class TeOAuthSettingsTest(unittest.TestCase):
+    KEY = b"k" * 32
+
+    def values(self, **overrides: str) -> dict[str, str]:
+        values = {
+            "TENDURA_TE_OAUTH_CLIENT_ID": "registered-client",
+            "TENDURA_TE_OAUTH_REDIRECT_URI": "https://bot.example/te/callback",
+            "TENDURA_TE_OAUTH_CALLBACK_PORT": "8080",
+            "TENDURA_TE_OAUTH_KEY": base64.b64encode(self.KEY).decode("ascii"),
+            "TENDURA_TE_OAUTH_KEY_VERSION": "3",
+        }
+        values.update(overrides)
+        return values
+
+    def test_parses_optional_group_and_hides_key(self) -> None:
+        settings = Settings.from_environ(self.values())
+
+        group = settings.te_oauth
+        self.assertIsNotNone(group)
+        self.assertEqual("registered-client", group.client_id)
+        self.assertEqual("https://bot.example/te/callback", group.redirect_uri)
+        self.assertEqual(8080, group.callback_port)
+        self.assertEqual(self.KEY, group.key)
+        self.assertEqual(3, group.key_version)
+        encoded = base64.b64encode(self.KEY).decode("ascii")
+        for text in (repr(settings), str(settings), repr(group), str(group)):
+            self.assertNotIn(encoded, text)
+            self.assertNotIn("kkkkkkkk", text)
+
+    def test_old_owner_mode_and_alice_still_validate(self) -> None:
+        settings = Settings.from_environ(
+            {
+                "TENDURA_TELEGRAM_TOKEN": "token",
+                "TENDURA_ALLOWED_TELEGRAM_ID": "123",
+                "TENDURA_TRAINING_ENDURANCE_SESSION": "session",
+                "TENDURA_TRAINING_ENDURANCE_USER_ID": "owner-id",
+            }
+        )
+        settings.validate_runtime()
+        self.assertIsNone(settings.te_oauth)
+        alice = Settings.from_environ(
+            {
+                "TENDURA_ALICE_SKILL_ID": "skill-id",
+                "TENDURA_ALLOWED_YANDEX_USER_ID": "yandex-user-id",
+                "TENDURA_TRAINING_ENDURANCE_COOKIE": "ory_kratos_session=value",
+                "TENDURA_TRAINING_ENDURANCE_USER_ID": "athlete-1",
+            }
+        )
+        alice.validate_alice()
+        self.assertIsNone(alice.te_oauth)
+
+    def test_rejects_partial_group_without_secret(self) -> None:
+        values = self.values()
+        del values["TENDURA_TE_OAUTH_KEY"]
+        with self.assertRaisesRegex(ConfigurationError, "TENDURA_TE_OAUTH_KEY"):
+            Settings.from_environ(values)
+
+    def test_rejects_invalid_uri_port_versions_scope_and_key(self) -> None:
+        for uri in (
+            "http://bot.example/te/callback",
+            "https://bot.example/",
+            "https://bot.example/te/callback?x=1",
+            "https://user@bot.example/te/callback",
+            "https://bot.example/te/callback#x",
+        ):
+            with self.subTest(uri=uri), self.assertRaises(ConfigurationError):
+                Settings.from_environ(
+                    self.values(TENDURA_TE_OAUTH_REDIRECT_URI=uri)
+                )
+        for port in ("0", "65536", "text"):
+            with self.subTest(port=port), self.assertRaises(ConfigurationError):
+                Settings.from_environ(
+                    self.values(TENDURA_TE_OAUTH_CALLBACK_PORT=port)
+                )
+        for version in ("0", "-1", "text"):
+            with self.subTest(version=version), self.assertRaises(ConfigurationError):
+                Settings.from_environ(
+                    self.values(TENDURA_TE_OAUTH_KEY_VERSION=version)
+                )
+        with self.assertRaises(ConfigurationError):
+            Settings.from_environ(
+                self.values(TENDURA_TE_OAUTH_CLIENT_ID="bad client")
+            )
+        for key in (
+            "not-base64-secret-value",
+            base64.b64encode(b"short").decode("ascii"),
+        ):
+            with self.subTest(key=key):
+                with self.assertRaises(ConfigurationError) as raised:
+                    Settings.from_environ(
+                        self.values(TENDURA_TE_OAUTH_KEY=key)
+                    )
+                self.assertNotIn(key, str(raised.exception))

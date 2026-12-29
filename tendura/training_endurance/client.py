@@ -13,6 +13,8 @@ from tendura.core.models import CalendarActivity, CalendarEntry, Workout
 
 GRAPHQL_URL = "https://app.trainingendurance.com/graphql"
 
+GET_ME_QUERY = "query getMe { userInfo { id } }"
+
 CALENDAR_ITEMS_QUERY = """
 query TenduraCalendarItems($request: CalendarItemsRequest!) {
   calendarItems(p: $request) {
@@ -65,10 +67,36 @@ class TrainingEnduranceError(RuntimeError):
 
 
 class TrainingEnduranceClient:
-    def __init__(self, session_token: str | None = None, *, cookie: str | None = None, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        session_token: str | None = None,
+        *,
+        cookie: str | None = None,
+        bearer_token: str | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        if bearer_token is not None and (
+            not bearer_token or session_token or cookie
+        ):
+            raise ValueError("Bearer-режим несовместим с сессией или cookie")
         self._session_token = session_token
         self._cookie = cookie
+        self._bearer_token = bearer_token
         self._client = client
+
+    async def current_user_id(self) -> str:
+        response = await self._request({"query": GET_ME_QUERY})
+        try:
+            user_id = response["data"]["userInfo"]["id"]
+        except (KeyError, TypeError) as error:
+            raise TrainingEnduranceError(
+                "В ответе getMe нет идентификатора пользователя"
+            ) from error
+        if not isinstance(user_id, str) or not user_id:
+            raise TrainingEnduranceError(
+                "В ответе getMe нет идентификатора пользователя"
+            )
+        return user_id
 
     async def workouts(self, *, user_id: str, dates: Sequence[date]) -> list[Workout]:
         entries = await self.calendar_entries(user_id=user_id, dates=dates)
@@ -152,10 +180,13 @@ class TrainingEnduranceClient:
 
     async def _post(self, client: httpx.AsyncClient, payload: Mapping[str, Any]) -> Mapping[str, Any]:
         headers = {}
-        if self._session_token:
-            headers["x-session-token"] = self._session_token
-        if self._cookie:
-            headers["Cookie"] = self._cookie
+        if self._bearer_token is not None:
+            headers["Authorization"] = "Bearer " + self._bearer_token
+        else:
+            if self._session_token:
+                headers["x-session-token"] = self._session_token
+            if self._cookie:
+                headers["Cookie"] = self._cookie
         try:
             response = await client.post(
                 GRAPHQL_URL,
