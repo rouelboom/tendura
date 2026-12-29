@@ -211,7 +211,10 @@ async def _reply(update: Update, text: str, reply_markup=None) -> None:
     query = update.callback_query
     if query is not None:
         message = getattr(query, "message", None) or update.effective_message
-        if message is not None and getattr(message, "photo", None):
+        if message is not None and (
+            getattr(message, "photo", None)
+            or isinstance(reply_markup, ReplyKeyboardMarkup)
+        ):
             await message.reply_text(
                 text,
                 reply_markup=reply_markup,
@@ -336,6 +339,12 @@ async def start_command(
             await _reply(update, "Приглашение уже использовано.")
         else:
             await _reply(update, "Приглашение недействительно.")
+        if (
+            menu_handler is not None
+            and claim.profile is not None
+            and claim.profile.status == "active"
+        ):
+            await menu_handler(update, context)
         return
     if user.id == settings.allowed_telegram_id:
         oauth = context.application.bot_data.get("te_oauth")
@@ -566,7 +575,11 @@ async def _connect_active(
         )
         return
     caption = (
-        "Выберите права как на фото:\n"
+        "Нажмите «Открыть Training Endurance». Выберите права как на фото и "
+        "нажмите «Разрешить». Вернитесь в чат и нажмите «Проверить подключение»."
+    )
+    fallback_text = (
+        "Нажмите «Открыть Training Endurance» и выберите права как на фото:\n"
         "• «Профиль и настройки» — «Только чтение».\n"
         "• «Тренировки и обсуждения» — «Чтение и запись».\n"
         "Нажмите «Разрешить», вернитесь в чат и нажмите «Проверить подключение»."
@@ -589,8 +602,8 @@ async def _connect_active(
                 caption=caption,
                 reply_markup=keyboard,
             )
-        except TelegramError:
-            await _reply(update, caption, keyboard)
+        except (OSError, TelegramError):
+            await _reply(update, fallback_text, keyboard)
     except TelegramError:
         await oauth.cancel(profile.id)
 
@@ -602,7 +615,7 @@ async def check_command(
     if active is None:
         return
     profile, _, _, chat = active
-    await _check_active(update, context, profile, chat)
+    await _check_active(update, context, profile, chat, existing=True)
 
 
 async def _check_active(
@@ -610,19 +623,31 @@ async def _check_active(
     context: ContextTypes.DEFAULT_TYPE,
     profile: Profile,
     chat,
+    *,
+    existing: bool = False,
 ) -> None:
     oauth = context.application.bot_data.get("te_oauth")
     if oauth is None:
         await _reply(update, "Подключение Training Endurance не настроено.")
         return
-    token = await oauth.pending_confirmation(profile.id, chat.id)
-    if token is not None:
-        await _confirm_active(update, context, profile, chat, token)
-        return
-    status = await oauth.status(profile.id)
-    if not connection_connected(status):
-        await _reply(update, _oauth_status_message(status))
-        return
+    if existing:
+        status = await oauth.status(profile.id)
+        if status.connection_version is None:
+            token = await oauth.pending_confirmation(profile.id, chat.id)
+            if token is not None:
+                await _confirm_active(update, context, profile, chat, token)
+                return
+            await _reply(update, _oauth_status_message(status))
+            return
+    else:
+        token = await oauth.pending_confirmation(profile.id, chat.id)
+        if token is not None:
+            await _confirm_active(update, context, profile, chat, token)
+            return
+        status = await oauth.status(profile.id)
+        if status.state != "connected":
+            await _reply(update, _oauth_status_message(status))
+            return
     try:
         access = await oauth.access(profile.id)
     except TrainingEnduranceOAuthError as error:

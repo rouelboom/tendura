@@ -812,8 +812,9 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
             check_update, check_query = self._callback_update(1002, "ac:check")
             await accounts._account_callback(check_update, runner_context)
 
-        call = check_query.edit_message_text.await_args
+        call = check_query.message.reply_text.await_args
         self.assertIn("✅ Training Endurance успешно подключён!", call.args[0])
+        self.assertIsNone(check_query.edit_message_text.await_args)
         self.assertNotIn("/menu", call.args[0])
         markup = call.kwargs["reply_markup"]
         self.assertIsInstance(markup, ReplyKeyboardMarkup)
@@ -895,6 +896,36 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             "preview", runner_context.user_data["comment_draft"].stage
         )
+
+    async def test_invitation_start_shows_participant_menu_keyboard(self) -> None:
+        now = time.time()
+        for token in ("invite-new", "invite-registered"):
+            self.store.create_invitation(
+                token, created_at=now, expires_at=now + 86400
+            )
+        expected_menu = (
+            [list(row) for row in PARTICIPANT_MENU_LAYOUT]
+            + [["Подключить Training Endurance"]]
+        )
+        for token in ("invite-new", "invite-new", "invite-registered"):
+            update, message = self._message_update(1003)
+            context = self._context(1003)
+            context.args = [token]
+            await start_command(update, context, menu_handler=_show_menu)
+            menu_call = message.reply_text.await_args
+            self.assertIn("Выберите действие", menu_call.args[0])
+            markup = menu_call.kwargs["reply_markup"]
+            self.assertIsInstance(markup, ReplyKeyboardMarkup)
+            self.assertEqual(
+                expected_menu,
+                [[button.text for button in row] for row in markup.keyboard],
+            )
+        profiles = [
+            profile
+            for profile in self.store.list_profiles()
+            if profile.telegram_id == 1003
+        ]
+        self.assertEqual(1, len(profiles))
 
     async def test_coros_admin_and_menu_permissions(self) -> None:
         owner_context = self._context(1001)

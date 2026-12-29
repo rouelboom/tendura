@@ -355,6 +355,8 @@ class OAuthAcceptanceTest(unittest.IsolatedAsyncioTestCase):
         update, query = self._callback_update(user_id, data)
         await accounts._account_callback(update, self._context(app, user_id))
         call = query.edit_message_text.await_args
+        if call is None:
+            call = query.message.reply_text.await_args
         self.assertIsNotNone(call)
         return call.args[0], call.kwargs.get("reply_markup")
 
@@ -400,8 +402,8 @@ class OAuthAcceptanceTest(unittest.IsolatedAsyncioTestCase):
         text = photo_call.kwargs["caption"]
         markup = photo_call.kwargs["reply_markup"]
         self.assertTrue(photo_call.kwargs["photo"].startswith(b"\x89PNG"))
-        self.assertIn("Только чтение", text)
-        self.assertIn("Чтение и запись", text)
+        self.assertIn("как на фото", text)
+        self.assertIn("Проверить подключение", text)
         button = self._buttons(markup)["Открыть Training Endurance"]
         link = button.url
         self.assertTrue(link.startswith(AUTHORIZE_URL + "?"))
