@@ -246,7 +246,7 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
         self.settings = Settings.from_environ(
             {
                 "TENDURA_TELEGRAM_TOKEN": "123:token",
-                "TENDURA_ALLOWED_TELEGRAM_ID": "1001",
+                "TENDURA_ADMIN_TELEGRAM_ID": "1001",
                 "TENDURA_STATE_DB": str(self.state_db),
                 "TENDURA_COROS_OAUTH_FILE": str(Path(self.tmp.name) / "coros.json"),
                 "TENDURA_TE_OAUTH_CLIENT_ID": CLIENT_ID,
@@ -687,7 +687,7 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
         owner_settings = Settings.from_environ(
             {
                 "TENDURA_TELEGRAM_TOKEN": "123:token",
-                "TENDURA_ALLOWED_TELEGRAM_ID": "1001",
+                "TENDURA_ADMIN_TELEGRAM_ID": "1001",
                 "TENDURA_TRAINING_ENDURANCE_SESSION": "owner-session",
                 "TENDURA_TRAINING_ENDURANCE_COOKIE": "owner-cookie",
                 "TENDURA_TRAINING_ENDURANCE_USER_ID": "te-owner",

@@ -28,7 +28,7 @@ class SettingsTest(unittest.TestCase):
             {
                 "TENDURA_TELEGRAM_TOKEN": "token",
                 "TENDURA_TELEGRAM_PROXY": "http://127.0.0.1:8080",
-                "TENDURA_ALLOWED_TELEGRAM_ID": "123",
+                "TENDURA_ADMIN_TELEGRAM_ID": "123",
                 "TENDURA_TRAINING_ENDURANCE_SESSION": "session",
                 "TENDURA_TRAINING_ENDURANCE_USER_ID": "user-id",
                 "TENDURA_TIMEZONE": "UTC",
@@ -45,13 +45,13 @@ class SettingsTest(unittest.TestCase):
 
     def test_rejects_invalid_telegram_id(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "должен быть целым"):
-            Settings.from_environ({"TENDURA_ALLOWED_TELEGRAM_ID": "text"})
+            Settings.from_environ({"TENDURA_ADMIN_TELEGRAM_ID": "text"})
 
     def test_accepts_cookie_instead_of_session_token(self) -> None:
         settings = Settings.from_environ(
             {
                 "TENDURA_TELEGRAM_TOKEN": "token",
-                "TENDURA_ALLOWED_TELEGRAM_ID": "123",
+                "TENDURA_ADMIN_TELEGRAM_ID": "123",
                 "TENDURA_TRAINING_ENDURANCE_COOKIE": "ory_kratos_session=value",
                 "TENDURA_TRAINING_ENDURANCE_USER_ID": "user-id",
             }
@@ -111,7 +111,7 @@ class TeOAuthSettingsTest(unittest.TestCase):
         settings = Settings.from_environ(
             {
                 "TENDURA_TELEGRAM_TOKEN": "token",
-                "TENDURA_ALLOWED_TELEGRAM_ID": "123",
+                "TENDURA_ADMIN_TELEGRAM_ID": "123",
                 "TENDURA_TRAINING_ENDURANCE_SESSION": "session",
                 "TENDURA_TRAINING_ENDURANCE_USER_ID": "owner-id",
             }
@@ -176,17 +176,17 @@ class TeOAuthSettingsTest(unittest.TestCase):
         settings = Settings.from_environ(
             self.values(
                 TENDURA_TELEGRAM_TOKEN="token",
-                TENDURA_ALLOWED_TELEGRAM_ID="123",
+                TENDURA_ADMIN_TELEGRAM_ID="123",
             )
         )
         settings.validate_runtime()
-        with self.assertRaisesRegex(ConfigurationError, "TENDURA_ALLOWED_TELEGRAM_ID"):
+        with self.assertRaisesRegex(ConfigurationError, "TENDURA_ADMIN_TELEGRAM_ID"):
             Settings.from_environ(
                 self.values(TENDURA_TELEGRAM_TOKEN="token")
             ).validate_runtime()
         with self.assertRaisesRegex(ConfigurationError, "TENDURA_TELEGRAM_TOKEN"):
             Settings.from_environ(
-                self.values(TENDURA_ALLOWED_TELEGRAM_ID="123")
+                self.values(TENDURA_ADMIN_TELEGRAM_ID="123")
             ).validate_runtime()
 
     def test_rejects_same_callback_port_for_coros_and_training_endurance(self) -> None:
@@ -194,7 +194,7 @@ class TeOAuthSettingsTest(unittest.TestCase):
             Settings.from_environ(
                 self.values(
                     TENDURA_TELEGRAM_TOKEN="token",
-                    TENDURA_ALLOWED_TELEGRAM_ID="123",
+                    TENDURA_ADMIN_TELEGRAM_ID="123",
                     TENDURA_COROS_REDIRECT_URI="https://bot.example/coros/callback",
                     TENDURA_COROS_CALLBACK_PORT="8080",
                 )
@@ -202,7 +202,7 @@ class TeOAuthSettingsTest(unittest.TestCase):
         settings = Settings.from_environ(
             self.values(
                 TENDURA_TELEGRAM_TOKEN="token",
-                TENDURA_ALLOWED_TELEGRAM_ID="123",
+                TENDURA_ADMIN_TELEGRAM_ID="123",
                 TENDURA_COROS_REDIRECT_URI="https://bot.example/coros/callback",
                 TENDURA_COROS_CALLBACK_PORT="8081",
             )

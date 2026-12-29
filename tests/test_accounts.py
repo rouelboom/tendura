@@ -74,7 +74,7 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         self.settings = Settings.from_environ(
             {
                 "TENDURA_TELEGRAM_TOKEN": "123:token",
-                "TENDURA_ALLOWED_TELEGRAM_ID": "1",
+                "TENDURA_ADMIN_TELEGRAM_ID": "1",
                 "TENDURA_STATE_DB": str(self.state_db),
                 "TENDURA_COROS_OAUTH_FILE": str(Path(self.tmp.name) / "coros.json"),
                 "TENDURA_TE_OAUTH_CLIENT_ID": CLIENT_ID,

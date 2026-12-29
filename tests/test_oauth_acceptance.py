@@ -70,7 +70,7 @@ class OAuthAcceptanceTest(unittest.IsolatedAsyncioTestCase):
         self.settings = Settings.from_environ(
             {
                 "TENDURA_TELEGRAM_TOKEN": "123:token",
-                "TENDURA_ALLOWED_TELEGRAM_ID": str(OWNER_ID),
+                "TENDURA_ADMIN_TELEGRAM_ID": str(OWNER_ID),
                 "TENDURA_STATE_DB": str(self.db_path),
                 "TENDURA_COROS_OAUTH_FILE": str(
                     Path(self.tmp.name) / "coros-oauth.json"

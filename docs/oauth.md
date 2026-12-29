@@ -149,7 +149,7 @@ HTTPS `redirect_uri`, например `https://bot.example/te/callback`. При
 
 Если задана хотя бы одна из пяти переменных, должны быть заданы все.
 В OAuth-режиме кроме них обязательны только два Telegram-параметра —
-`TENDURA_TELEGRAM_TOKEN` и `TENDURA_ALLOWED_TELEGRAM_ID`; остальные параметры
+`TENDURA_TELEGRAM_TOKEN` и `TENDURA_ADMIN_TELEGRAM_ID`; остальные параметры
 имеют значения по умолчанию: `TENDURA_TIMEZONE=Europe/Moscow`,
 `TENDURA_NOTIFICATION_TIME=07:00`,
 `TENDURA_STATE_DB=data/tendura.sqlite3`,
@@ -296,7 +296,7 @@ Push в `main` автоматически запускает тесты и `depl
    `/etc/tendura/tendura.env` с ключом `TENDURA_TE_OAUTH_KEY` — отдельно, в
    другом защищённом хранилище; не кладите ключ в тот же каталог или архив,
    что и копия БД. Убедитесь, что в env заданы все пять `TENDURA_TE_OAUTH_*`
-   и обязательные `TENDURA_TELEGRAM_TOKEN` и `TENDURA_ALLOWED_TELEGRAM_ID`,
+   и обязательные `TENDURA_TELEGRAM_TOKEN` и `TENDURA_ADMIN_TELEGRAM_ID`,
    а для владельца — прежний `TENDURA_TRAINING_ENDURANCE_USER_ID`.
 4. Для первой поставки скопируйте код вручную согласованным способом,
    например двумя `rsync` из `tendura/` в `/opt/tendura/tendura/` и

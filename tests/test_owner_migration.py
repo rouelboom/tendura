@@ -56,7 +56,7 @@ class OwnerMigrationTest(unittest.IsolatedAsyncioTestCase):
     def _settings(self, **overrides: str) -> Settings:
         values = {
             "TENDURA_TELEGRAM_TOKEN": "123:token",
-            "TENDURA_ALLOWED_TELEGRAM_ID": str(OWNER_TELEGRAM_ID),
+            "TENDURA_ADMIN_TELEGRAM_ID": str(OWNER_TELEGRAM_ID),
             "TENDURA_STATE_DB": str(self.path),
             "TENDURA_COROS_OAUTH_FILE": str(
                 Path(self.tmp.name) / "coros-oauth.json"

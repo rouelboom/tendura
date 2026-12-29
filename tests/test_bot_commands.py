@@ -32,7 +32,7 @@ def _settings() -> Settings:
     return Settings.from_environ(
         {
             "TENDURA_TELEGRAM_TOKEN": "123:token",
-            "TENDURA_ALLOWED_TELEGRAM_ID": "1",
+            "TENDURA_ADMIN_TELEGRAM_ID": "1",
             "TENDURA_TRAINING_ENDURANCE_SESSION": "session",
             "TENDURA_TRAINING_ENDURANCE_USER_ID": "athlete",
         }
@@ -43,7 +43,7 @@ def _oauth_settings(state_db: Path) -> Settings:
     return Settings.from_environ(
         {
             "TENDURA_TELEGRAM_TOKEN": "123:token",
-            "TENDURA_ALLOWED_TELEGRAM_ID": "1",
+            "TENDURA_ADMIN_TELEGRAM_ID": "1",
             "TENDURA_STATE_DB": str(state_db),
             "TENDURA_COROS_OAUTH_FILE": str(state_db.parent / "coros.json"),
             "TENDURA_TE_OAUTH_CLIENT_ID": "registered-client",
@@ -87,7 +87,7 @@ class BotCommandsTest(unittest.TestCase):
         settings = Settings.from_environ(
             {
                 "TENDURA_TELEGRAM_TOKEN": "123:token",
-                "TENDURA_ALLOWED_TELEGRAM_ID": "1",
+                "TENDURA_ADMIN_TELEGRAM_ID": "1",
                 "TENDURA_TRAINING_ENDURANCE_SESSION": "session",
                 "TENDURA_TRAINING_ENDURANCE_USER_ID": "athlete",
             }
@@ -135,7 +135,7 @@ class BotCommandsTest(unittest.TestCase):
             {
                 "TENDURA_TELEGRAM_TOKEN": "123:token",
                 "TENDURA_TELEGRAM_PROXY": "http://127.0.0.1:8080",
-                "TENDURA_ALLOWED_TELEGRAM_ID": "1",
+                "TENDURA_ADMIN_TELEGRAM_ID": "1",
                 "TENDURA_TRAINING_ENDURANCE_SESSION": "session",
                 "TENDURA_TRAINING_ENDURANCE_USER_ID": "athlete",
             }

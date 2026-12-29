@@ -48,7 +48,7 @@ class Settings:
         return cls(
             telegram_token=_optional(values, "TENDURA_TELEGRAM_TOKEN"),
             telegram_proxy=_optional(values, "TENDURA_TELEGRAM_PROXY"),
-            allowed_telegram_id=_optional_int(values, "TENDURA_ALLOWED_TELEGRAM_ID"),
+            allowed_telegram_id=_optional_int(values, "TENDURA_ADMIN_TELEGRAM_ID"),
             training_endurance_session=_optional(values, "TENDURA_TRAINING_ENDURANCE_SESSION"),
             training_endurance_cookie=_optional(values, "TENDURA_TRAINING_ENDURANCE_COOKIE"),
             training_endurance_user_id=_optional(values, "TENDURA_TRAINING_ENDURANCE_USER_ID"),
@@ -71,7 +71,7 @@ class Settings:
         self.validate_coros_callback()
         required = [
             ("TENDURA_TELEGRAM_TOKEN", self.telegram_token),
-            ("TENDURA_ALLOWED_TELEGRAM_ID", self.allowed_telegram_id),
+            ("TENDURA_ADMIN_TELEGRAM_ID", self.allowed_telegram_id),
         ]
         if self.te_oauth is None:
             required.append(
