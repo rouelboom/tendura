@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 import sqlite3
 import tempfile
@@ -84,6 +85,14 @@ class TeOAuthTestCase(unittest.IsolatedAsyncioTestCase):
             http=self.http,
             clock=lambda: self.now,
         )
+
+    def _set_profile_status(self, status: str) -> None:
+        with closing(sqlite3.connect(Path(self.tmp.name) / "state.sqlite3")) as db:
+            db.execute(
+                "UPDATE profiles SET status = ? WHERE id = ?",
+                (status, self.profile.id),
+            )
+            db.commit()
 
     def _default_token(self, form: dict[str, str], request: httpx.Request):
         if form["grant_type"] == "authorization_code":
@@ -591,6 +600,170 @@ class TeOAuthTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(
             self.store.load_connection(self.profile.id, PROVIDER)
         )
+
+    async def test_profile_blocked_during_discovery_and_refresh(self) -> None:
+        self.store.save_connection(
+            self.profile.id,
+            PROVIDER,
+            "te-user-1",
+            access_token="old-access",
+            refresh_token="old-refresh",
+            expires_at=0.0,
+            scopes=SCOPES,
+        )
+        discovery_entered = asyncio.Event()
+        discovery_release = asyncio.Event()
+
+        async def handler(request):
+            if request.method == "GET" and str(request.url) == DISCOVERY_URL:
+                discovery_entered.set()
+                await discovery_release.wait()
+                return httpx.Response(
+                    200, json=self.discovery_body, request=request
+                )
+            response = self._handle(request)
+            if inspect.isawaitable(response):
+                response = await response
+            return response
+
+        http = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            trust_env=False,
+        )
+        self.addAsyncCleanup(http.aclose)
+        oauth = TrainingEnduranceOAuth(
+            self.store,
+            client_id=CLIENT_ID,
+            redirect_uri=REDIRECT_URI,
+            http=http,
+            clock=lambda: self.now,
+        )
+        pending = asyncio.create_task(oauth.access(self.profile.id))
+        await asyncio.wait_for(discovery_entered.wait(), 2)
+        self._set_profile_status("blocked")
+        discovery_release.set()
+        with self.assertRaises(TrainingEnduranceOAuthError):
+            await pending
+        self.assertEqual([], self.token_calls)
+        connection = self.store.load_connection(self.profile.id, PROVIDER)
+        self.assertEqual("old-access", connection.access_token)
+        self.assertEqual("old-refresh", connection.refresh_token)
+
+        self._set_profile_status("active")
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_refresh(form, request):
+            entered.set()
+            await release.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "access-2",
+                    "refresh_token": "refresh-2",
+                    "token_type": "Bearer",
+                    "expires_in": 7200,
+                    "scope": SCOPE_VALUE,
+                },
+                request=request,
+            )
+
+        self.token_handler = slow_refresh
+        pending = asyncio.create_task(oauth.access(self.profile.id))
+        await asyncio.wait_for(entered.wait(), 2)
+        self._set_profile_status("blocked")
+        release.set()
+        with self.assertRaises(TrainingEnduranceOAuthError):
+            await pending
+        connection = self.store.load_connection(self.profile.id, PROVIDER)
+        self.assertEqual("access-2", connection.access_token)
+        self.assertEqual("refresh-2", connection.refresh_token)
+        self.assertEqual(1, len(self.token_calls))
+
+        self._set_profile_status("active")
+        access = await oauth.access(self.profile.id)
+        self.assertEqual("access-2", access.access_token)
+        self.assertEqual(1, len(self.token_calls))
+
+    async def test_failed_relogin_status_survives_old_connection_refresh(self) -> None:
+        await self.connect()
+
+        def missing_scope(form, request):
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "new-access",
+                    "refresh_token": "new-refresh",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "scope": "offline_access profile:read training:read",
+                },
+                request=request,
+            )
+
+        self.token_handler = missing_scope
+        _, query, state = await self.begin()
+        self.assertFalse(await self.oauth.callback(state, "auth-code"))
+        status = await self.oauth.status(self.profile.id)
+        self.assertEqual("failed", status.state)
+        self.assertIn("training:write", status.error)
+        self.assertEqual(1, status.connection_version)
+        connection = self.store.load_connection(self.profile.id, PROVIDER)
+        self.assertEqual("access-1", connection.access_token)
+        self.assertEqual("refresh-1", connection.refresh_token)
+
+        for _ in range(2):
+            _, query, state = await self.begin()
+            self.assertFalse(await self.oauth.callback(state, None))
+            status = await self.oauth.status(self.profile.id)
+            self.assertEqual("denied", status.state)
+            self.assertIsNone(status.error)
+            self.assertEqual(1, status.connection_version)
+
+        def refresh(form, request):
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "access-2",
+                    "refresh_token": "refresh-2",
+                    "token_type": "Bearer",
+                    "expires_in": 7200,
+                    "scope": SCOPE_VALUE,
+                },
+                request=request,
+            )
+
+        self.token_handler = refresh
+        self.now = 5000.0
+        access = await self.oauth.access(self.profile.id)
+        self.assertEqual("access-2", access.access_token)
+        status = await self.oauth.status(self.profile.id)
+        self.assertEqual("denied", status.state)
+        self.assertIsNone(status.error)
+        self.assertEqual(1, status.connection_version)
+
+        self.token_handler = missing_scope
+        _, query, state = await self.begin()
+        self.assertFalse(await self.oauth.callback(state, "auth-code"))
+        status = await self.oauth.status(self.profile.id)
+        self.assertEqual("failed", status.state)
+        self.assertIn("training:write", status.error)
+        self.assertEqual(1, status.connection_version)
+
+        self.token_handler = refresh
+        self.now = 13000.0
+        access = await self.oauth.access(self.profile.id)
+        self.assertEqual("access-2", access.access_token)
+        status = await self.oauth.status(self.profile.id)
+        self.assertEqual("failed", status.state)
+        self.assertIn("training:write", status.error)
+        self.assertEqual(1, status.connection_version)
+
+        await self.begin()
+        status = await self.oauth.status(self.profile.id)
+        self.assertEqual("pending", status.state)
+        self.assertIsNone(status.error)
+        self.assertEqual(1, status.connection_version)
 
     async def test_stale_refresh_does_not_overwrite_reconnection(self) -> None:
         self.store.save_connection(

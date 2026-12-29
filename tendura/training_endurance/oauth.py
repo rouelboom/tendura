@@ -337,14 +337,16 @@ class TrainingEnduranceOAuth:
             return TrainingEnduranceOAuthStatus(
                 state=state, connection_version=version
             )
+        outcome = self._outcomes.get(profile_id)
+        if outcome is not None:
+            state, error = outcome
+            return TrainingEnduranceOAuthStatus(
+                state=state, error=error, connection_version=version
+            )
         if connection is not None:
             return TrainingEnduranceOAuthStatus(
                 state="connected", connection_version=version
             )
-        outcome = self._outcomes.get(profile_id)
-        if outcome is not None:
-            state, error = outcome
-            return TrainingEnduranceOAuthStatus(state=state, error=error)
         return TrainingEnduranceOAuthStatus(state="none")
 
     async def access(
@@ -376,6 +378,7 @@ class TrainingEnduranceOAuth:
                     access_token=connection.access_token,
                 )
             token_endpoint = (await self._discover())[1]
+            self._active_profile(profile_id)
             current = self._store.load_connection(profile_id, PROVIDER)
             if current is None:
                 raise TrainingEnduranceOAuthNotConnectedError(
@@ -456,7 +459,7 @@ class TrainingEnduranceOAuth:
                 raise TrainingEnduranceOAuthConnectionChangedError(
                     "Подключение Training Endurance изменилось во время обновления"
                 ) from error
-            self._outcomes.pop(profile_id, None)
+            self._active_profile(profile_id)
             return TrainingEnduranceAccess(
                 profile_id=profile_id,
                 version=rotated.version,
