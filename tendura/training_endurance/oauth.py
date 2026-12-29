@@ -290,8 +290,10 @@ class TrainingEnduranceOAuth:
         attempt = self._current.get(profile_id)
         if attempt is None or attempt.stage != "awaiting_confirmation":
             return False
-        if not isinstance(token, str) or not secrets.compare_digest(
-            attempt.confirm_token, token
+        if (
+            not isinstance(token, str)
+            or not token.isascii()
+            or not secrets.compare_digest(attempt.confirm_token, token)
         ):
             return False
         if chat_id != attempt.chat_id:

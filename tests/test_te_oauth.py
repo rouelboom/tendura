@@ -223,6 +223,9 @@ class TeOAuthTestCase(unittest.IsolatedAsyncioTestCase):
             await self.oauth.pending_confirmation(self.profile.id, 2002)
         )
         self.assertFalse(
+            await self.oauth.confirm(self.profile.id, self.profile.telegram_id, "токен")
+        )
+        self.assertFalse(
             await self.oauth.confirm(self.profile.id, 2002, token)
         )
         self.assertIsNone(

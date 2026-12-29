@@ -7,10 +7,11 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from collections.abc import Mapping
 from contextlib import closing
 from datetime import time as dt_time
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -137,7 +138,7 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         oauth: TrainingEnduranceOAuth | None = None,
         args: tuple[str, ...] = (),
         user_id: int = 1,
-        application_user_data: dict | None = None,
+        application_user_data: Mapping | None = None,
         bot_data: dict | None = None,
     ):
         data = {"settings": self.settings, "profile_store": self.store}
@@ -146,7 +147,8 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         if bot_data:
             data.update(bot_data)
         app_user_data = {} if application_user_data is None else application_user_data
-        app_user_data.setdefault(user_id, {})
+        if user_id not in app_user_data:
+            app_user_data[user_id] = {}
         bot = SimpleNamespace(
             username="tendura_bot",
             get_me=AsyncMock(return_value=SimpleNamespace(username="tendura_bot")),
@@ -563,6 +565,13 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         token = confirm_data.rsplit(":", 1)[1]
         self.assertNotIn(token, confirm_text)
 
+        non_ascii_data = confirm_data.rsplit(":", 1)[0] + ":токен"
+        text, _, _ = await self._callback(context, 1001, non_ascii_data)
+        self.assertIn("недействительно", text)
+        self.assertIsNone(
+            self.store.load_connection(first_profile.id, PROVIDER)
+        )
+
         foreign_update, foreign_query = self._callback_update(1002, confirm_data)
         await accounts._account_callback(
             foreign_update, self._context(oauth=oauth, user_id=1002)
@@ -697,13 +706,25 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
                 "feedback_draft": "target-feedback",
             },
         }
+        app_user_data_view = MappingProxyType(app_user_data)
+        target_context = self._context(
+            oauth=oauth,
+            user_id=1001,
+            application_user_data=app_user_data_view,
+        )
+        _, markup = await self._command(
+            delete_command, target_context, user_id=1001
+        )
+        delete_yes = _buttons(markup)["Удалить"].callback_data
+        self.assertTrue(delete_yes.startswith("ac:delete_yes:"))
+        self.assertEqual(3, len(app_user_data[1001]))
         text, _ = await self._command(
             block_command,
             self._context(
                 user_id=1,
                 args=("1001",),
                 oauth=oauth,
-                application_user_data=app_user_data,
+                application_user_data=app_user_data_view,
             ),
             user_id=1,
         )
@@ -747,6 +768,9 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("разблокирован", text)
         self.assertEqual("active", self.store.get_profile(profile.id).status)
+        text, _, _ = await self._callback(target_context, 1001, delete_yes)
+        self.assertIn("недействительно", text)
+        self.assertEqual("active", self.store.get_profile(profile.id).status)
 
     async def test_disconnect_confirmation_deletes_secrets_and_cancels_attempt(self) -> None:
         profile = self._add_profile(1001)
@@ -777,15 +801,30 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("Отключить Training Endurance", text)
         labels = _buttons(markup)
-        self.assertEqual("ac:disconnect_yes", labels["Отключить"].callback_data)
-        self.assertEqual("ac:disconnect_no", labels["Отмена"].callback_data)
-        self.assertIsNotNone(self.store.load_connection(profile.id, PROVIDER))
-
-        text, _, _ = await self._callback(context, 1001, "ac:disconnect_no")
-        self.assertIn("отменено", text)
+        confirm_data = labels["Отключить"].callback_data
+        cancel_data = labels["Отмена"].callback_data
+        self.assertTrue(confirm_data.startswith("ac:disconnect_yes:"))
+        self.assertTrue(cancel_data.startswith("ac:disconnect_no:"))
+        self.assertLessEqual(len(confirm_data.encode("utf-8")), 64)
+        self.assertLessEqual(len(cancel_data.encode("utf-8")), 64)
         self.assertIsNotNone(self.store.load_connection(profile.id, PROVIDER))
 
         text, _, _ = await self._callback(context, 1001, "ac:disconnect_yes")
+        self.assertIn("недействительно", text)
+        self.assertIsNotNone(self.store.load_connection(profile.id, PROVIDER))
+
+        text, _, _ = await self._callback(context, 1001, cancel_data)
+        self.assertIn("отменено", text)
+        self.assertIsNotNone(self.store.load_connection(profile.id, PROVIDER))
+        text, _, _ = await self._callback(context, 1001, confirm_data)
+        self.assertIn("недействительно", text)
+        self.assertIsNotNone(self.store.load_connection(profile.id, PROVIDER))
+
+        _, markup = await self._command(
+            disconnect_command, context, user_id=1001
+        )
+        confirm_data = _buttons(markup)["Отключить"].callback_data
+        text, _, _ = await self._callback(context, 1001, confirm_data)
         self.assertIn("отключён", text)
         self.assertIsNone(self.store.load_connection(profile.id, PROVIDER))
         self.assertEqual({}, app_user_data[1001])
@@ -798,6 +837,8 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
                     (profile.id,),
                 ).fetchall(),
             )
+        text, _, _ = await self._callback(context, 1001, confirm_data)
+        self.assertIn("недействительно", text)
 
     async def test_delete_flow_confirms_and_clears_secrets_and_drafts(self) -> None:
         profile = self._add_profile(1001)
@@ -827,15 +868,22 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Удалить профиль", text)
         self.assertIn("30 дней", text)
         labels = _buttons(markup)
-        self.assertEqual("ac:delete_yes", labels["Удалить"].callback_data)
-        self.assertEqual("ac:delete_no", labels["Отмена"].callback_data)
+        confirm_data = labels["Удалить"].callback_data
+        cancel_data = labels["Отмена"].callback_data
+        self.assertTrue(confirm_data.startswith("ac:delete_yes:"))
+        self.assertTrue(cancel_data.startswith("ac:delete_no:"))
         self.assertIsNotNone(self.store.load_connection(profile.id, PROVIDER))
 
-        text, _, _ = await self._callback(context, 1001, "ac:delete_no")
+        text, _, _ = await self._callback(context, 1001, cancel_data)
         self.assertIn("отменено", text)
         self.assertEqual("active", self.store.get_profile(profile.id).status)
+        text, _, _ = await self._callback(context, 1001, confirm_data)
+        self.assertIn("недействительно", text)
+        self.assertEqual("active", self.store.get_profile(profile.id).status)
 
-        text, _, _ = await self._callback(context, 1001, "ac:delete_yes")
+        _, markup = await self._command(delete_command, context, user_id=1001)
+        confirm_data = _buttons(markup)["Удалить"].callback_data
+        text, _, _ = await self._callback(context, 1001, confirm_data)
         self.assertIn("удалён", text)
         deleted = self.store.get_profile(profile.id)
         self.assertEqual("deleted", deleted.status)
@@ -850,8 +898,106 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
             profile_command, context, user_id=1001
         )
         self.assertIn("удалён", text)
-        text, _, _ = await self._callback(context, 1001, "ac:delete_yes")
+        text, _, _ = await self._callback(context, 1001, confirm_data)
         self.assertIn("удалён", text)
+
+    async def test_account_confirmation_is_bound_to_latest_request_and_connection(self) -> None:
+        profile = self._add_profile(1001)
+        self.store.save_connection(
+            profile.id,
+            PROVIDER,
+            "te-user-1",
+            access_token="synthetic-access-bound",
+            refresh_token="synthetic-refresh-bound",
+            expires_at=self.now + 3600.0,
+            scopes=SCOPES,
+        )
+        oauth = self._oauth()
+        context = self._context(oauth=oauth, user_id=1001)
+
+        _, first_markup = await self._command(
+            disconnect_command, context, user_id=1001
+        )
+        first_yes = _buttons(first_markup)["Отключить"].callback_data
+        _, second_markup = await self._command(
+            disconnect_command, context, user_id=1001
+        )
+        second_yes = _buttons(second_markup)["Отключить"].callback_data
+        self.assertNotEqual(first_yes, second_yes)
+        text, _, _ = await self._callback(context, 1001, first_yes)
+        self.assertIn("недействительно", text)
+        self.assertIsNotNone(self.store.load_connection(profile.id, PROVIDER))
+        text, _, _ = await self._callback(
+            context, 1001, _buttons(second_markup)["Отмена"].callback_data
+        )
+        self.assertIn("отменено", text)
+
+        _, delete_markup = await self._command(
+            delete_command, context, user_id=1001
+        )
+        delete_yes = _buttons(delete_markup)["Удалить"].callback_data
+        self.store.save_connection(
+            profile.id,
+            PROVIDER,
+            "te-user-1",
+            access_token="synthetic-access-reconnected",
+            refresh_token="synthetic-refresh-reconnected",
+            expires_at=self.now + 7200.0,
+            scopes=SCOPES,
+        )
+        text, _, _ = await self._callback(context, 1001, delete_yes)
+        self.assertIn("недействительно", text)
+        self.assertEqual("active", self.store.get_profile(profile.id).status)
+
+        _, delete_markup = await self._command(
+            delete_command, context, user_id=1001
+        )
+        delete_yes = _buttons(delete_markup)["Удалить"].callback_data
+        update, message = self._message_update(user_id=1001)
+        await connect_command(update, context)
+        text, _, _ = await self._callback(context, 1001, delete_yes)
+        self.assertIn("недействительно", text)
+        self.assertEqual("active", self.store.get_profile(profile.id).status)
+
+        with patch("tendura.telegram.accounts.time.time", return_value=self.now):
+            _, delete_markup = await self._command(
+                delete_command, context, user_id=1001
+            )
+        delete_yes = _buttons(delete_markup)["Удалить"].callback_data
+        with patch(
+            "tendura.telegram.accounts.time.time",
+            return_value=self.now + accounts.CONFIRMATION_TTL + 1,
+        ):
+            text, _, _ = await self._callback(context, 1001, delete_yes)
+        self.assertIn("недействительно", text)
+        self.assertEqual("active", self.store.get_profile(profile.id).status)
+
+    async def test_status_splits_long_lists_across_messages(self) -> None:
+        profiles = [self._add_profile(1000 + index) for index in range(50)]
+        invitations = self.store.list_invitations()
+        self.assertEqual(50, len(invitations))
+        update, message = self._message_update(user_id=1)
+        with patch("tendura.telegram.accounts.time.time", return_value=self.now):
+            await status_command(update, self._context(user_id=1))
+        texts = [call.args[0] for call in message.reply_text.await_args_list]
+        self.assertGreater(len(texts), 1)
+        self.assertTrue(all(len(text) <= 4096 for text in texts))
+        lines = [line for text in texts for line in text.splitlines()]
+        for profile in profiles:
+            self.assertIn(
+                f"ID {profile.id}, Telegram {profile.telegram_id} — активен, "
+                "Europe/Moscow, 07:00, уведомления вкл",
+                lines,
+            )
+        for invitation in invitations:
+            self.assertTrue(
+                any(
+                    line.startswith(f"№{invitation.id} — использовано, до ")
+                    for line in lines
+                )
+            )
+        self.assertEqual(50, sum(line.startswith("ID ") for line in lines))
+        self.assertEqual(50, sum(line.startswith("№") for line in lines))
 
     async def test_deleted_profiles_are_purged_after_30_days(self) -> None:
         profile = self._add_profile(1001)

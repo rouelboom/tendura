@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import secrets
 import time
+from collections.abc import Mapping, MutableMapping
 from datetime import datetime, time as dt_time, timezone as dt_timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -30,6 +31,9 @@ DEFAULT_NOTIFICATION_TIME = dt_time(7, 0)
 INVITATION_TTL = 24 * 60 * 60
 PROFILE_RETENTION = 30 * 24 * 60 * 60
 DRAFT_KEYS = ("comment_draft", "feedback_draft")
+CONFIRMATION_KEY = "account_confirmation"
+CONFIRMATION_TTL = 600
+MESSAGE_LIMIT = 4096
 
 ACCOUNT_COMMANDS = (
     BotCommand("profile", "Профиль и настройки"),
@@ -438,6 +442,7 @@ async def _connect_active(
     if oauth is None:
         await _reply(update, "Подключение Training Endurance не настроено.")
         return
+    _clear_confirmation(context)
     try:
         link = await oauth.start(profile.id, chat.id)
     except TrainingEnduranceOAuthError:
@@ -546,6 +551,7 @@ async def _confirm_active(
         await _reply(update, "Подключение Training Endurance не настроено.")
         return
     if await oauth.confirm(profile.id, chat.id, token):
+        _clear_confirmation(context)
         await _reply(
             update,
             "Training Endurance подключён. Доступ сохранён только для вашего профиля.",
@@ -662,12 +668,14 @@ async def disconnect_command(
     active = await _require_active(update, context)
     if active is None:
         return
+    profile, _, _, _ = active
     await _confirm_keyboard(
         update,
-        "Отключить Training Endurance? Сохранённые токены и черновики будут удалены.",
-        "Отключить",
-        "ac:disconnect_yes",
-        "ac:disconnect_no",
+        context,
+        profile,
+        action="disconnect",
+        text="Отключить Training Endurance? Сохранённые токены и черновики будут удалены.",
+        label="Отключить",
     )
 
 
@@ -677,28 +685,117 @@ async def delete_command(
     active = await _require_active(update, context)
     if active is None:
         return
+    profile, _, _, _ = active
     await _confirm_keyboard(
         update,
-        "Удалить профиль Tendura? Токены и черновики будут удалены сразу, "
+        context,
+        profile,
+        action="delete",
+        text="Удалить профиль Tendura? Токены и черновики будут удалены сразу, "
         "остальные данные — через 30 дней.",
-        "Удалить",
-        "ac:delete_yes",
-        "ac:delete_no",
+        label="Удалить",
     )
+
+
+async def _connection_version(
+    context: ContextTypes.DEFAULT_TYPE, profile_id: int
+) -> int | None:
+    oauth = context.application.bot_data.get("te_oauth")
+    if oauth is None:
+        return None
+    status = await oauth.status(profile_id)
+    return status.connection_version
+
+
+def _create_confirmation(
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    action: str,
+    profile_id: int,
+    connection_version: int | None,
+) -> str:
+    marker = secrets.token_urlsafe(16)
+    context.user_data[CONFIRMATION_KEY] = {
+        "marker": marker,
+        "action": action,
+        "profile_id": profile_id,
+        "connection_version": connection_version,
+        "expires_at": time.time() + CONFIRMATION_TTL,
+    }
+    return marker
+
+
+def _consume_confirmation(
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    action: str,
+    profile_id: int,
+    marker: str,
+    connection_version: int | None,
+    now: float,
+) -> bool:
+    data = context.user_data
+    if not isinstance(data, MutableMapping):
+        return False
+    pending = data.get(CONFIRMATION_KEY)
+    if not isinstance(pending, Mapping):
+        return False
+    stored_marker = pending.get("marker")
+    if (
+        not isinstance(stored_marker, str)
+        or not isinstance(marker, str)
+        or not stored_marker.isascii()
+        or not marker.isascii()
+        or not secrets.compare_digest(stored_marker, marker)
+    ):
+        return False
+    data.pop(CONFIRMATION_KEY, None)
+    expires_at = pending.get("expires_at")
+    return (
+        pending.get("action") == action
+        and pending.get("profile_id") == profile_id
+        and pending.get("connection_version") == connection_version
+        and isinstance(expires_at, (int, float))
+        and now < expires_at
+    )
+
+
+def _clear_confirmation(
+    context: ContextTypes.DEFAULT_TYPE, telegram_id: int | None = None
+) -> None:
+    if telegram_id is None:
+        _pop_keys(context.user_data, (CONFIRMATION_KEY,))
+        return
+    user_data = getattr(context.application, "user_data", None)
+    if isinstance(user_data, Mapping):
+        _pop_keys(user_data.get(telegram_id), (CONFIRMATION_KEY,))
 
 
 async def _confirm_keyboard(
     update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    profile: Profile,
+    *,
+    action: str,
     text: str,
     label: str,
-    confirm_data: str,
-    cancel_data: str,
 ) -> None:
+    version = await _connection_version(context, profile.id)
+    marker = _create_confirmation(
+        context,
+        action=action,
+        profile_id=profile.id,
+        connection_version=version,
+    )
     keyboard = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(label, callback_data=confirm_data),
-                InlineKeyboardButton("Отмена", callback_data=cancel_data),
+                InlineKeyboardButton(
+                    label, callback_data=f"ac:{action}_yes:{marker}"
+                ),
+                InlineKeyboardButton(
+                    "Отмена", callback_data=f"ac:{action}_no:{marker}"
+                ),
             ]
         ]
     )
@@ -713,6 +810,7 @@ async def _disconnect_active(
     oauth = context.application.bot_data.get("te_oauth")
     if oauth is not None:
         await oauth.disconnect(profile.id)
+    _clear_confirmation(context)
     _clear_drafts(context, profile.telegram_id, clear_current=True)
     await _reply(
         update, "Training Endurance отключён. Сохранённые токены удалены."
@@ -729,12 +827,19 @@ async def _delete_active(
         await oauth.disconnect(profile.id)
     store: ProfileStore = context.application.bot_data["profile_store"]
     store.delete_profile_data(profile.id, deleted_at=time.time())
+    _clear_confirmation(context)
     _clear_drafts(context, profile.telegram_id, clear_current=True)
     await _reply(
         update,
         "Профиль удалён. Секреты и черновики удалены; остальные данные будут "
         "удалены через 30 дней.",
     )
+
+
+def _pop_keys(data, keys: tuple[str, ...]) -> None:
+    if isinstance(data, MutableMapping):
+        for key in keys:
+            data.pop(key, None)
 
 
 def _clear_drafts(
@@ -744,17 +849,10 @@ def _clear_drafts(
     clear_current: bool,
 ) -> None:
     if clear_current:
-        data = context.user_data
-        if isinstance(data, dict):
-            for key in DRAFT_KEYS:
-                data.pop(key, None)
-    application = context.application
-    user_data = getattr(application, "user_data", None)
-    if isinstance(user_data, dict):
-        data = user_data.get(telegram_id)
-        if isinstance(data, dict):
-            for key in DRAFT_KEYS:
-                data.pop(key, None)
+        _pop_keys(context.user_data, DRAFT_KEYS)
+    user_data = getattr(context.application, "user_data", None)
+    if isinstance(user_data, Mapping):
+        _pop_keys(user_data.get(telegram_id), DRAFT_KEYS)
 
 
 async def _account_callback(
@@ -800,16 +898,37 @@ async def _account_callback(
         await _set_notifications(update, store, profile, parts[2] == "on")
     elif action == "disconnect_request":
         await disconnect_command(update, context)
-    elif action == "disconnect_yes":
-        await _disconnect_active(update, context, profile)
-    elif action == "disconnect_no":
-        await _reply(update, "Отключение отменено.")
     elif action == "delete_request":
         await delete_command(update, context)
-    elif action == "delete_yes":
-        await _delete_active(update, context, profile)
-    elif action == "delete_no":
-        await _reply(update, "Удаление профиля отменено.")
+    elif action in (
+        "disconnect_yes",
+        "disconnect_no",
+        "delete_yes",
+        "delete_no",
+    ):
+        marker = parts[2] if len(parts) == 3 else ""
+        confirm_action = (
+            "disconnect" if action.startswith("disconnect_") else "delete"
+        )
+        version = await _connection_version(context, profile.id)
+        if not _consume_confirmation(
+            context,
+            action=confirm_action,
+            profile_id=profile.id,
+            marker=marker,
+            connection_version=version,
+            now=time.time(),
+        ):
+            await _reply(update, "Подтверждение недействительно или устарело.")
+            return
+        if action == "disconnect_yes":
+            await _disconnect_active(update, context, profile)
+        elif action == "disconnect_no":
+            await _reply(update, "Отключение отменено.")
+        elif action == "delete_yes":
+            await _delete_active(update, context, profile)
+        else:
+            await _reply(update, "Удаление профиля отменено.")
 
 
 async def _bot_username(context: ContextTypes.DEFAULT_TYPE) -> str | None:
@@ -915,7 +1034,26 @@ async def status_command(
     else:
         lines.append("")
         lines.append("Профилей нет.")
-    await _reply(update, "\n".join(lines))
+    for chunk in _split_lines(lines):
+        await _reply(update, chunk)
+
+
+def _split_lines(lines: list[str], limit: int = MESSAGE_LIMIT) -> list[str]:
+    chunks: list[str] = []
+    current: list[str] = []
+    length = 0
+    for line in lines:
+        if current and length + 1 + len(line) > limit:
+            chunks.append("\n".join(current))
+            current = []
+            length = 0
+        if current:
+            length += 1
+        current.append(line)
+        length += len(line)
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
 
 
 async def block_command(
@@ -945,6 +1083,7 @@ async def block_command(
     oauth = context.application.bot_data.get("te_oauth")
     if oauth is not None:
         await oauth.cancel(profile.id)
+    _clear_confirmation(context, telegram_id)
     _clear_drafts(context, telegram_id, clear_current=False)
     await _reply(
         update, f"Профиль Telegram ID {telegram_id} заблокирован."
