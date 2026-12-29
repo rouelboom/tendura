@@ -336,10 +336,9 @@ class OwnerMigrationTest(unittest.IsolatedAsyncioTestCase):
         await start_command(update, context, menu_handler=_show_menu)
         text = message.reply_text.await_args.args[0]
         markup = message.reply_text.await_args.kwargs.get("reply_markup")
-        self.assertIn("Выберите действие", text)
+        self.assertEqual(accounts.PRE_CONNECT_GREETING, text)
         self.assertEqual(
-            [list(row) for row in MENU_LAYOUT]
-            + [["Подключить Training Endurance"]],
+            [[accounts.CONNECT_LABEL]],
             [[button.text for button in row] for row in markup.keyboard],
         )
 
@@ -354,6 +353,10 @@ class OwnerMigrationTest(unittest.IsolatedAsyncioTestCase):
         )
         update, message = self._message_update(OWNER_TELEGRAM_ID)
         await start_command(update, context, menu_handler=_show_menu)
+        self.assertIn(
+            "Выберите действие",
+            message.reply_text.await_args.args[0],
+        )
         markup = message.reply_text.await_args.kwargs.get("reply_markup")
         self.assertEqual(
             [list(row) for row in MENU_LAYOUT]

@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
+from telegram import ReplyKeyboardMarkup
 
 from tendura.config import Settings
 from tendura.core.notification_state import NotificationState
@@ -448,6 +449,7 @@ class OAuthAcceptanceTest(unittest.IsolatedAsyncioTestCase):
             user_id, app, "ac:check"
         )
         self.assertIn("✅ Training Endurance успешно подключён!", check_text)
+        self.assertIn("/profile", check_text)
         self.assertEqual(
             ["Подключить TE повторно", "Проверить подключение с TE"],
             [button.text for button in check_markup.keyboard[-1]],
@@ -474,10 +476,12 @@ class OAuthAcceptanceTest(unittest.IsolatedAsyncioTestCase):
                 text, markup = await self._command(
                     start_command, user_id, app, args=(token,)
                 )
-                self.assertIn("Профиль создан", text)
-                self.assertIn("Europe/Moscow", text)
-                self.assertIn("07:00", text)
-                self.assertIn("Подключить Training Endurance", self._buttons(markup))
+                self.assertEqual(accounts.PRE_CONNECT_GREETING, text)
+                self.assertIsInstance(markup, ReplyKeyboardMarkup)
+                self.assertEqual(
+                    [[accounts.CONNECT_LABEL]],
+                    [[button.text for button in row] for row in markup.keyboard],
+                )
                 profile = self._store(app).get_profile_by_telegram_id(user_id)
                 self.assertIsNotNone(profile)
                 self.assertEqual("active", profile.status)

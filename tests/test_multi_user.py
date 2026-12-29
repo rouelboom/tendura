@@ -814,13 +814,15 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
 
         call = check_query.message.reply_text.await_args
         self.assertIn("✅ Training Endurance успешно подключён!", call.args[0])
+        self.assertIn("/profile", call.args[0])
         self.assertIsNone(check_query.edit_message_text.await_args)
         self.assertNotIn("/menu", call.args[0])
         markup = call.kwargs["reply_markup"]
         self.assertIsInstance(markup, ReplyKeyboardMarkup)
         self.assertEqual(
-            ["Подключить TE повторно", "Проверить подключение с TE"],
-            [button.text for button in markup.keyboard[-1]],
+            [list(row) for row in PARTICIPANT_MENU_LAYOUT]
+            + [["Подключить TE повторно", "Проверить подключение с TE"]],
+            [[button.text for button in row] for row in markup.keyboard],
         )
         self.assertNotIn("feedback_draft", self.application.user_data[1002])
         self.assertNotIn("comment_draft", self.application.user_data[1002])
@@ -903,17 +905,15 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
             self.store.create_invitation(
                 token, created_at=now, expires_at=now + 86400
             )
-        expected_menu = (
-            [list(row) for row in PARTICIPANT_MENU_LAYOUT]
-            + [["Подключить Training Endurance"]]
-        )
+        expected_menu = [[accounts.CONNECT_LABEL]]
         for token in ("invite-new", "invite-new", "invite-registered"):
             update, message = self._message_update(1003)
             context = self._context(1003)
             context.args = [token]
             await start_command(update, context, menu_handler=_show_menu)
+            self.assertEqual(1, message.reply_text.await_count)
             menu_call = message.reply_text.await_args
-            self.assertIn("Выберите действие", menu_call.args[0])
+            self.assertEqual(accounts.PRE_CONNECT_GREETING, menu_call.args[0])
             markup = menu_call.kwargs["reply_markup"]
             self.assertIsInstance(markup, ReplyKeyboardMarkup)
             self.assertEqual(
@@ -968,22 +968,23 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
         self.store.delete_connection(self.runner.id, PROVIDER)
         before_update, before_message = self._message_update(1002)
         await _show_menu(before_update, runner_context)
-        before_markup = before_message.reply_text.await_args.kwargs["reply_markup"]
+        before_call = before_message.reply_text.await_args
+        self.assertEqual(accounts.PRE_CONNECT_GREETING, before_call.args[0])
+        before_markup = before_call.kwargs["reply_markup"]
         self.assertEqual(
-            [list(row) for row in PARTICIPANT_MENU_LAYOUT]
-            + [["Подключить Training Endurance"]],
+            [[accounts.CONNECT_LABEL]],
             [[button.text for button in row] for row in before_markup.keyboard],
         )
         before_start_update, before_start_message = self._message_update(1002)
         await start_command(
             before_start_update, runner_context, menu_handler=_show_menu
         )
-        before_start_markup = (
-            before_start_message.reply_text.await_args.kwargs["reply_markup"]
-        )
+        self.assertEqual(1, before_start_message.reply_text.await_count)
+        before_start_call = before_start_message.reply_text.await_args
+        self.assertEqual(accounts.PRE_CONNECT_GREETING, before_start_call.args[0])
+        before_start_markup = before_start_call.kwargs["reply_markup"]
         self.assertEqual(
-            [list(row) for row in PARTICIPANT_MENU_LAYOUT]
-            + [["Подключить Training Endurance"]],
+            [[accounts.CONNECT_LABEL]],
             [[button.text for button in row] for row in before_start_markup.keyboard],
         )
 

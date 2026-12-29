@@ -55,6 +55,9 @@ PERMISSIONS_IMAGE = Path(__file__).with_name("oauth-permissions-ru.png")
 CONNECT_LABEL = "Подключить Training Endurance"
 RECONNECT_LABEL = "Подключить TE повторно"
 CHECK_LABEL = "Проверить подключение с TE"
+PRE_CONNECT_GREETING = "Здравствуйте! Подключите Training Endurance кнопкой ниже."
+MENU_GREETING = "Выберите действие кнопкой ниже."
+SETTINGS_HINT = "Настройки времени и уведомлений доступны в /profile."
 MENU_LAYOUT = (
     ("Сегодня", "Завтра", "Неделя"),
     ("Самочувствие и нагрузка",),
@@ -69,8 +72,13 @@ MENU_CONNECTION_LABELS = (CONNECT_LABEL, RECONNECT_LABEL, CHECK_LABEL)
 
 
 def menu_keyboard(*, owner: bool, connected: bool) -> ReplyKeyboardMarkup:
-    rows = [list(row) for row in (MENU_LAYOUT if owner else PARTICIPANT_MENU_LAYOUT)]
-    rows.append([RECONNECT_LABEL, CHECK_LABEL] if connected else [CONNECT_LABEL])
+    if connected:
+        rows = [
+            list(row) for row in (MENU_LAYOUT if owner else PARTICIPANT_MENU_LAYOUT)
+        ]
+        rows.append([RECONNECT_LABEL, CHECK_LABEL])
+    else:
+        rows = [[CONNECT_LABEL]]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 
@@ -286,6 +294,32 @@ async def _require_owner(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return user, store
 
 
+async def _reply_connection_menu(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, profile: Profile
+) -> None:
+    oauth = context.application.bot_data.get("te_oauth")
+    connected = bool(
+        oauth is not None and connection_connected(await oauth.status(profile.id))
+    )
+    await _reply(
+        update,
+        MENU_GREETING if connected else PRE_CONNECT_GREETING,
+        _connection_menu_keyboard(context, profile, connected=connected),
+    )
+
+
+async def _show_start_menu(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    profile: Profile,
+    menu_handler,
+) -> None:
+    if menu_handler is not None:
+        await menu_handler(update, context)
+        return
+    await _reply_connection_menu(update, context, profile)
+
+
 async def start_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -315,36 +349,21 @@ async def start_command(
             notification_time=DEFAULT_NOTIFICATION_TIME,
             notifications_enabled=True,
         )
-        if claim.outcome == "created" and claim.profile is not None:
-            await _send_onboarding(update, claim.profile)
-        elif claim.outcome == "already_claimed" and claim.profile is not None:
-            await _show_profile(update, context, claim.profile)
-        elif claim.outcome == "already_registered":
-            await _reply(update, "У вас уже есть профиль Tendura.")
-            await _show_profile(update, context, claim.profile)
-        elif claim.outcome == "blocked":
-            await _reply(
-                update, "Профиль заблокирован. Обратитесь к администратору."
-            )
-        elif claim.outcome == "deleted":
-            await _reply(
-                update,
-                "Профиль удалён. Обратитесь к администратору за новым приглашением.",
-            )
-        elif claim.outcome == "revoked":
-            await _reply(update, "Приглашение отозвано.")
-        elif claim.outcome == "expired":
-            await _reply(update, "Срок приглашения истёк.")
-        elif claim.outcome == "claimed":
-            await _reply(update, "Приглашение уже использовано.")
-        else:
-            await _reply(update, "Приглашение недействительно.")
-        if (
-            menu_handler is not None
-            and claim.profile is not None
-            and claim.profile.status == "active"
-        ):
-            await menu_handler(update, context)
+        refusal_messages = {
+            "blocked": "Профиль заблокирован. Обратитесь к администратору.",
+            "deleted": (
+                "Профиль удалён. Обратитесь к администратору за новым приглашением."
+            ),
+            "revoked": "Приглашение отозвано.",
+            "expired": "Срок приглашения истёк.",
+            "claimed": "Приглашение уже использовано.",
+            "invalid": "Приглашение недействительно.",
+        }
+        refusal = refusal_messages.get(claim.outcome)
+        if refusal is not None:
+            await _reply(update, refusal)
+        elif claim.profile is not None and claim.profile.status == "active":
+            await _show_start_menu(update, context, claim.profile, menu_handler)
         return
     if user.id == settings.allowed_telegram_id:
         oauth = context.application.bot_data.get("te_oauth")
@@ -353,10 +372,7 @@ async def start_command(
             profile = store.get_profile_by_telegram_id(user.id)
             if profile is not None:
                 if profile.status == "active":
-                    if menu_handler is not None:
-                        await menu_handler(update, context)
-                    else:
-                        await _show_profile(update, context, profile)
+                    await _show_start_menu(update, context, profile, menu_handler)
                     return
                 if profile.status == "blocked":
                     await _reply(
@@ -384,10 +400,7 @@ async def start_command(
         )
         return
     if profile.status == "active":
-        if menu_handler is not None:
-            await menu_handler(update, context)
-            return
-        await _show_profile(update, context, profile)
+        await _show_start_menu(update, context, profile, menu_handler)
     elif profile.status == "blocked":
         await _reply(
             update, "Профиль заблокирован. Обратитесь к администратору."
@@ -396,42 +409,6 @@ async def start_command(
         await _reply(update, "Профиль удалён. Обратитесь к администратору.")
     else:
         await _reply(update, "Профиль недоступен.")
-
-
-async def _send_onboarding(update: Update, profile: Profile) -> None:
-    text = (
-        "Профиль создан.\n"
-        f"По умолчанию выбраны {profile.timezone} и "
-        f"{profile.notification_time:%H:%M}. "
-        "Чтобы выбрать другое время или пояс, используйте /time ЧЧ:ММ "
-        "и /timezone Europe/Moscow (любой пояс IANA) или кнопки ниже.\n"
-        "Подключите Training Endurance кнопкой ниже — бот будет работать "
-        "только с вашим аккаунтом."
-    )
-    keyboard = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "Подключить Training Endurance", callback_data="ac:connect"
-                )
-            ],
-            [
-                InlineKeyboardButton("Изменить время", callback_data="ac:time_hint"),
-                InlineKeyboardButton("Изменить пояс", callback_data="ac:zone_hint"),
-            ],
-            [
-                InlineKeyboardButton(
-                    "Профиль и настройки", callback_data="ac:profile"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "Выключить уведомления", callback_data="ac:notify:off"
-                )
-            ],
-        ]
-    )
-    await _reply(update, text, keyboard)
 
 
 async def profile_command(
@@ -726,7 +703,7 @@ async def _confirm_active(
         _clear_drafts(context, profile.telegram_id, clear_current=True)
         await _reply(
             update,
-            "✅ Training Endurance успешно подключён!",
+            "✅ Training Endurance успешно подключён!\n" + SETTINGS_HINT,
             _connection_menu_keyboard(context, profile, connected=True),
         )
     else:
@@ -986,7 +963,9 @@ async def _disconnect_active(
     _clear_confirmation(context)
     _clear_drafts(context, profile.telegram_id, clear_current=True)
     await _reply(
-        update, "Training Endurance отключён. Сохранённые токены удалены."
+        update,
+        "Training Endurance отключён. Сохранённые токены удалены.",
+        _connection_menu_keyboard(context, profile, connected=False),
     )
 
 

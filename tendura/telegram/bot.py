@@ -54,9 +54,11 @@ from tendura.telegram.accounts import (
     CHECK_LABEL,
     CONNECT_LABEL,
     MENU_CONNECTION_LABELS,
+    MENU_GREETING,
     MENU_LAYOUT,
     PARTICIPANT_ACCOUNT_COMMANDS,
     PARTICIPANT_MENU_LAYOUT,
+    PRE_CONNECT_GREETING,
     RECONNECT_LABEL,
     check_command,
     connect_command,
@@ -484,7 +486,7 @@ async def _show_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             and connection_connected(await oauth.status(profile.id))
         )
         await message.reply_text(
-            "Выберите действие кнопкой ниже.",
+            MENU_GREETING if connected else PRE_CONNECT_GREETING,
             reply_markup=menu_keyboard(
                 owner=user.id == settings.allowed_telegram_id,
                 connected=connected,

@@ -319,13 +319,12 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
             text, markup = await self._command(
                 start_command, context, user_id=1001
             )
-        self.assertIn("Профиль создан", text)
-        self.assertIn("Europe/Moscow", text)
-        self.assertIn("07:00", text)
-        labels = _buttons(markup)
-        self.assertIn("Подключить Training Endurance", labels)
-        self.assertIn("Изменить время", labels)
-        self.assertIn("Изменить пояс", labels)
+        self.assertEqual(accounts.PRE_CONNECT_GREETING, text)
+        self.assertIsInstance(markup, ReplyKeyboardMarkup)
+        self.assertEqual(
+            [[accounts.CONNECT_LABEL]],
+            [[button.text for button in row] for row in markup.keyboard],
+        )
         profile = self.store.get_profile_by_telegram_id(1001)
         self.assertIsNotNone(profile)
         self.assertEqual("active", profile.status)
@@ -335,10 +334,14 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1001, self.store.list_invitations()[0].claimed_by)
 
         with patch("tendura.telegram.accounts.time.time", return_value=1100.0):
-            repeated_text, _ = await self._command(
+            repeated_text, repeated_markup = await self._command(
                 start_command, context, user_id=1001
             )
-        self.assertIn("Профиль Tendura", repeated_text)
+        self.assertEqual(accounts.PRE_CONNECT_GREETING, repeated_text)
+        self.assertEqual(
+            [[accounts.CONNECT_LABEL]],
+            [[button.text for button in row] for row in repeated_markup.keyboard],
+        )
         self.assertEqual(1, len(self.store.list_profiles()))
 
         text, _ = await self._command(
@@ -622,8 +625,15 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
 
         context.user_data["comment_draft"] = "synthetic-draft"
         context.user_data["feedback_draft"] = "synthetic-draft"
-        text, _, _ = await self._callback(context, 1001, confirm_data)
+        text, markup, _ = await self._callback(context, 1001, confirm_data)
         self.assertIn("✅ Training Endurance успешно подключён!", text)
+        self.assertIn("/profile", text)
+        self.assertIsInstance(markup, ReplyKeyboardMarkup)
+        self.assertEqual(
+            [list(row) for row in accounts.PARTICIPANT_MENU_LAYOUT]
+            + [[accounts.RECONNECT_LABEL, accounts.CHECK_LABEL]],
+            [[button.text for button in row] for row in markup.keyboard],
+        )
         self.assertEqual({}, context.user_data)
         connection = self.store.load_connection(first_profile.id, PROVIDER)
         self.assertIsNotNone(connection)
@@ -1136,8 +1146,13 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
             disconnect_command, context, user_id=1001
         )
         confirm_data = _buttons(markup)["Отключить"].callback_data
-        text, _, _ = await self._callback(context, 1001, confirm_data)
+        text, markup, _ = await self._callback(context, 1001, confirm_data)
         self.assertIn("отключён", text)
+        self.assertIsInstance(markup, ReplyKeyboardMarkup)
+        self.assertEqual(
+            [[accounts.CONNECT_LABEL]],
+            [[button.text for button in row] for row in markup.keyboard],
+        )
         self.assertIsNone(self.store.load_connection(profile.id, PROVIDER))
         self.assertEqual({}, app_user_data[1001])
         self.assertIsNone(await oauth.pending_confirmation(profile.id, 1001))
