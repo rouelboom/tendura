@@ -51,6 +51,11 @@ ACCOUNT_COMMANDS = (
     BotCommand("block", "Заблокировать профиль"),
     BotCommand("unblock", "Разблокировать профиль"),
 )
+PARTICIPANT_ACCOUNT_COMMANDS = tuple(
+    command
+    for command in ACCOUNT_COMMANDS
+    if command.command not in ("invite", "revoke", "status", "block", "unblock")
+)
 
 
 def setup_accounts(
@@ -264,6 +269,12 @@ async def start_command(
         )
         return
     if profile.status == "active":
+        oauth = context.application.bot_data.get("te_oauth")
+        if menu_handler is not None and oauth is not None:
+            status = await oauth.status(profile.id)
+            if status.connection_version is not None:
+                await menu_handler(update, context)
+                return
         await _show_profile(update, context, profile)
     elif profile.status == "blocked":
         await _reply(
@@ -552,9 +563,11 @@ async def _confirm_active(
         return
     if await oauth.confirm(profile.id, chat.id, token):
         _clear_confirmation(context)
+        _clear_drafts(context, profile.telegram_id, clear_current=True)
         await _reply(
             update,
-            "Training Endurance подключён. Доступ сохранён только для вашего профиля.",
+            "Training Endurance подключён. Доступ сохранён только для вашего профиля. "
+            "Откройте меню командой /menu.",
         )
     else:
         await _reply(

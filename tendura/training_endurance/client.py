@@ -116,7 +116,11 @@ class TrainingEnduranceClient:
         else:
             async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
                 response = await self._post(client, payload)
-        return calendar_entries_from_response(response, user_id=user_id)
+        return calendar_entries_from_response(
+            response,
+            user_id=user_id,
+            strict_user_id=self._bearer_token is not None,
+        )
 
     async def update_comment(self, workout: Workout, comment: str) -> None:
         response = await self._update_workout(
@@ -207,13 +211,23 @@ class TrainingEnduranceClient:
         return body
 
 
-def workouts_from_response(response: Mapping[str, Any], *, user_id: str) -> list[Workout]:
-    entries = calendar_entries_from_response(response, user_id=user_id)
+def workouts_from_response(
+    response: Mapping[str, Any],
+    *,
+    user_id: str,
+    strict_user_id: bool = False,
+) -> list[Workout]:
+    entries = calendar_entries_from_response(
+        response, user_id=user_id, strict_user_id=strict_user_id
+    )
     return [entry for entry in entries if isinstance(entry, Workout)]
 
 
 def calendar_entries_from_response(
-    response: Mapping[str, Any], *, user_id: str
+    response: Mapping[str, Any],
+    *,
+    user_id: str,
+    strict_user_id: bool = False,
 ) -> list[CalendarEntry]:
     try:
         records = response["data"]["calendarItems"]["records"]
@@ -224,6 +238,10 @@ def calendar_entries_from_response(
 
     entries = []
     for record in records:
+        if strict_user_id and (
+            not isinstance(record, Mapping) or record.get("userID") != user_id
+        ):
+            continue
         if isinstance(record, Mapping) and record.get("type") in ("EVENT", "REST"):
             entry = _activity_from_record(record, user_id=user_id)
         else:

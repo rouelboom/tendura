@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import secrets
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from html import escape
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from httpx import Limits
 from telegram import (
     BotCommand,
+    BotCommandScopeChat,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
@@ -46,11 +49,23 @@ from tendura.core.feedback import (
 )
 from tendura.core.models import Workout
 from tendura.core.notification_state import NotificationState
-from tendura.telegram.accounts import ACCOUNT_COMMANDS, setup_accounts
+from tendura.telegram.accounts import (
+    ACCOUNT_COMMANDS,
+    PARTICIPANT_ACCOUNT_COMMANDS,
+    setup_accounts,
+)
 from tendura.telegram.formatting import format_workouts
 from tendura.telegram.notifications import schedule_daily_notifications
 from tendura.telegram.polling import PollingRequest
 from tendura.training_endurance.client import TrainingEnduranceClient, TrainingEnduranceError
+from tendura.training_endurance.oauth import (
+    TrainingEnduranceAccess,
+    TrainingEnduranceOAuthConnectionChangedError,
+    TrainingEnduranceOAuthError,
+    TrainingEnduranceOAuthNotConnectedError,
+    TrainingEnduranceOAuthRevokedError,
+    TrainingEnduranceOAuthTemporaryError,
+)
 
 
 BOT_COMMANDS = (
@@ -64,6 +79,9 @@ BOT_COMMANDS = (
     BotCommand("cancel", "Отменить подготовленный отчёт"),
     BotCommand("edit", "Изменить подготовленный отчёт"),
 )
+PARTICIPANT_BOT_COMMANDS = tuple(
+    command for command in BOT_COMMANDS if command.command != "comment_coros"
+)
 
 WORKOUT_WINDOW_DAYS = 7
 
@@ -71,6 +89,11 @@ MENU_LAYOUT = (
     ("Сегодня", "Завтра", "Неделя"),
     ("Самочувствие и нагрузка",),
     ("Отчёт из COROS", "Написать отчёт"),
+)
+PARTICIPANT_MENU_LAYOUT = (
+    ("Сегодня", "Завтра", "Неделя"),
+    ("Самочувствие и нагрузка",),
+    ("Написать отчёт",),
 )
 
 
@@ -82,6 +105,9 @@ class FeedbackDraft:
     feeling: FeedbackOption | None = None
     exertion: FeedbackOption | None = None
     stage: Literal["select", "feeling", "exertion", "preview", "saving"] = "select"
+    profile_id: int | None = None
+    connection_version: int | None = None
+    athlete_id: str | None = None
 
 
 @dataclass
@@ -95,14 +121,13 @@ class CommentDraft:
     from_coros: bool = False
     coros_choices: dict[str, CorosActivity] = field(default_factory=dict)
     preview_version: int = 0
+    profile_id: int | None = None
+    connection_version: int | None = None
+    athlete_id: str | None = None
 
 
 def build_application(settings: Settings) -> Application:
     settings.validate_runtime()
-    client = TrainingEnduranceClient(
-        settings.training_endurance_session,
-        cookie=settings.training_endurance_cookie,
-    )
     builder = (
         Application.builder()
         .token(settings.telegram_token or "")
@@ -122,10 +147,15 @@ def build_application(settings: Settings) -> Application:
         builder = builder.proxy(settings.telegram_proxy)
     application = builder.build()
     application.bot_data["settings"] = settings
-    application.bot_data["training_client"] = client
-    application.bot_data["get_workouts"] = GetWorkouts(
-        client, user_id=settings.training_endurance_user_id or ""
-    )
+    if settings.te_oauth is None:
+        client = TrainingEnduranceClient(
+            settings.training_endurance_session,
+            cookie=settings.training_endurance_cookie,
+        )
+        application.bot_data["training_client"] = client
+        application.bot_data["get_workouts"] = GetWorkouts(
+            client, user_id=settings.training_endurance_user_id or ""
+        )
     application.bot_data["coros_client"] = CorosClient(settings.coros_oauth_file, state=NotificationState(settings.state_db))
     if settings.coros_redirect_uri:
         oauth = CorosOAuth(application.bot_data["coros_client"], settings.coros_redirect_uri)
@@ -178,10 +208,20 @@ async def _set_commands(application: Application) -> None:
         if server:
             await server.start()
     settings = application.bot_data.get("settings")
-    commands = BOT_COMMANDS
     if settings is not None and getattr(settings, "te_oauth", None) is not None:
-        commands = BOT_COMMANDS + ACCOUNT_COMMANDS
-    await application.bot.set_my_commands(commands)
+        owner = getattr(settings, "allowed_telegram_id", None)
+        if owner is None:
+            await application.bot.set_my_commands(BOT_COMMANDS + ACCOUNT_COMMANDS)
+        else:
+            await application.bot.set_my_commands(
+                PARTICIPANT_BOT_COMMANDS + PARTICIPANT_ACCOUNT_COMMANDS
+            )
+            await application.bot.set_my_commands(
+                BOT_COMMANDS + ACCOUNT_COMMANDS,
+                scope=BotCommandScopeChat(chat_id=owner),
+            )
+        return
+    await application.bot.set_my_commands(BOT_COMMANDS)
 
 
 async def _shutdown_callback(application: Application) -> None:
@@ -191,10 +231,168 @@ async def _shutdown_callback(application: Application) -> None:
             await server.close()
 
 
+def _oauth_enabled(settings) -> bool:
+    return getattr(settings, "te_oauth", None) is not None
+
+
+def _context_oauth_enabled(context) -> bool:
+    application = getattr(context, "application", None)
+    bot_data = getattr(application, "bot_data", None)
+    if not isinstance(bot_data, Mapping):
+        return False
+    return _oauth_enabled(bot_data.get("settings"))
+
+
+def _private_chat(update) -> bool:
+    user = getattr(update, "effective_user", None)
+    chat = getattr(update, "effective_chat", None)
+    return bool(
+        user
+        and chat
+        and getattr(chat, "type", None) == "private"
+        and chat.id == user.id
+    )
+
+
+def _active_profile(context, user_id: int):
+    application = getattr(context, "application", None)
+    bot_data = getattr(application, "bot_data", None)
+    if not isinstance(bot_data, Mapping):
+        return None
+    store = bot_data.get("profile_store")
+    if store is None:
+        return None
+    profile = store.get_profile_by_telegram_id(user_id)
+    if profile is None or profile.status != "active":
+        return None
+    return profile
+
+
+def _oauth_error_message(error: TrainingEnduranceOAuthError) -> str:
+    if isinstance(error, TrainingEnduranceOAuthNotConnectedError):
+        return "Training Endurance не подключён. Подключите его командой /connect."
+    if isinstance(error, TrainingEnduranceOAuthConnectionChangedError):
+        return (
+            "Подключение Training Endurance изменилось. "
+            "Начните действие заново."
+        )
+    if isinstance(error, TrainingEnduranceOAuthRevokedError):
+        return (
+            "Доступ Training Endurance отозван. "
+            "Подключите аккаунт заново командой /connect."
+        )
+    if isinstance(error, TrainingEnduranceOAuthTemporaryError):
+        return "Training Endurance временно недоступен. Повторите позже."
+    return "Не удалось получить доступ Training Endurance. Проверьте подключение."
+
+
+async def _oauth_access_for(
+    target,
+    context: ContextTypes.DEFAULT_TYPE,
+    profile_id: int,
+    *,
+    expected_version: int | None = None,
+) -> TrainingEnduranceAccess | None:
+    oauth = context.application.bot_data.get("te_oauth")
+    if oauth is None:
+        await _send(target, "Подключение Training Endurance не настроено.")
+        return None
+    try:
+        return await oauth.access(
+            profile_id, expected_version=expected_version
+        )
+    except TrainingEnduranceOAuthError as error:
+        await _send(target, _oauth_error_message(error))
+        return None
+
+
+async def _oauth_draft_access(
+    context: ContextTypes.DEFAULT_TYPE,
+    draft: CommentDraft | FeedbackDraft,
+) -> tuple[TrainingEnduranceAccess | None, str | None]:
+    if (
+        draft.profile_id is None
+        or draft.connection_version is None
+        or draft.athlete_id is None
+    ):
+        return None, "Черновик устарел. Начните действие заново."
+    oauth = context.application.bot_data.get("te_oauth")
+    if oauth is None:
+        return None, "Подключение Training Endurance не настроено."
+    try:
+        access = await oauth.access(
+            draft.profile_id, expected_version=draft.connection_version
+        )
+    except TrainingEnduranceOAuthError as error:
+        return None, _oauth_error_message(error)
+    if access.external_id != draft.athlete_id:
+        return None, (
+            "Подключение Training Endurance изменилось. "
+            "Начните действие заново."
+        )
+    return access, None
+
+
+async def _draft_is_current(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    draft: CommentDraft | FeedbackDraft,
+) -> bool:
+    if not _context_oauth_enabled(context):
+        return True
+    if (
+        draft.profile_id is None
+        or draft.connection_version is None
+        or draft.athlete_id is None
+    ):
+        return False
+    user = getattr(update, "effective_user", None)
+    profile = _active_profile(context, user.id) if user is not None else None
+    if profile is None or profile.id != draft.profile_id:
+        return False
+    oauth = context.application.bot_data.get("te_oauth")
+    if oauth is None:
+        return False
+    status = await oauth.status(profile.id)
+    return status.connection_version == draft.connection_version
+
+
+def _draft_timezone(context, draft: CommentDraft | FeedbackDraft):
+    if _context_oauth_enabled(context) and draft.profile_id is not None:
+        store = context.application.bot_data.get("profile_store")
+        profile = store.get_profile(draft.profile_id) if store is not None else None
+        if profile is not None:
+            return ZoneInfo(profile.timezone)
+    settings = context.application.bot_data["settings"]
+    return settings.timezone
+
+
+async def _profile_or_deny(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _private_chat(update):
+        await _reply_text(update, "Действие доступно только в личном чате с ботом.")
+        return None
+    profile = _active_profile(context, update.effective_user.id)
+    if profile is None:
+        await _reply_text(update, "Доступ к Tendura не разрешён.")
+        return None
+    return profile
+
+
+async def _reply_text(update: Update, text: str) -> None:
+    message = getattr(update, "effective_message", None)
+    if message is not None:
+        await message.reply_text(text)
+
+
 async def _coros_private(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     user, chat, message = update.effective_user, update.effective_chat, update.effective_message
-    owner = context.application.bot_data["settings"].allowed_telegram_id
-    if not user or not chat or not message or user.id != owner:
+    settings = context.application.bot_data["settings"]
+    owner = settings.allowed_telegram_id
+    if not user or not chat or not message:
+        return False
+    if user.id != owner:
+        if _oauth_enabled(settings):
+            await message.reply_text("Команда доступна только владельцу.")
         return False
     if chat.type != "private" or chat.id != owner:
         await message.reply_text("Откройте личный чат с ботом для переподключения COROS.")
@@ -265,12 +463,27 @@ async def _coros_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def _show_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await _allowed(update, context):
+    settings = context.application.bot_data["settings"]
+    layout = MENU_LAYOUT
+    if _oauth_enabled(settings):
+        user = update.effective_user
+        message = update.effective_message
+        if user is None or message is None:
+            return
+        if not _private_chat(update):
+            await message.reply_text("Откройте личный чат с ботом.")
+            return
+        if user.id != settings.allowed_telegram_id:
+            if _active_profile(context, user.id) is None:
+                await message.reply_text("Доступ к Tendura не разрешён.")
+                return
+            layout = PARTICIPANT_MENU_LAYOUT
+    elif not await _allowed(update, context):
         return
     await update.effective_message.reply_text(
         "Выберите действие кнопкой ниже.",
         reply_markup=ReplyKeyboardMarkup(
-            [list(row) for row in MENU_LAYOUT], resize_keyboard=True, is_persistent=True
+            [list(row) for row in layout], resize_keyboard=True, is_persistent=True
         ),
     )
 
@@ -289,16 +502,40 @@ async def _menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await handler(update, context)
 
 
+async def _profile_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    profile = await _profile_or_deny(update, context)
+    if profile is None:
+        return None
+    return datetime.now(ZoneInfo(profile.timezone)).date()
+
+
 async def _today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if _context_oauth_enabled(context):
+        today = await _profile_today(update, context)
+        if today is None:
+            return
+        await _send_period(update, context, [today])
+        return
     await _send_period(update, context, [date.today()])
 
 
 async def _tomorrow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if _context_oauth_enabled(context):
+        today = await _profile_today(update, context)
+        if today is None:
+            return
+        await _send_period(update, context, [today + timedelta(days=1)])
+        return
     await _send_period(update, context, [date.today() + timedelta(days=1)])
 
 
 async def _week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    today = date.today()
+    if _context_oauth_enabled(context):
+        today = await _profile_today(update, context)
+        if today is None:
+            return
+    else:
+        today = date.today()
     await _send_period(update, context, [today + timedelta(days=offset) for offset in range(7)])
 
 
@@ -308,9 +545,27 @@ async def _prepare_feedback(
     if not await _allowed(update, context):
         return
     settings: Settings = context.application.bot_data["settings"]
-    draft = FeedbackDraft(secrets.token_hex(4))
-    context.user_data["feedback_draft"] = draft
-    end = datetime.now(settings.timezone).date()
+    if _oauth_enabled(settings):
+        profile = _active_profile(context, update.effective_user.id)
+        if profile is None:
+            return
+        access = await _oauth_access_for(
+            update.effective_message, context, profile.id
+        )
+        if access is None:
+            return
+        draft = FeedbackDraft(
+            secrets.token_hex(4),
+            profile_id=profile.id,
+            connection_version=access.version,
+            athlete_id=access.external_id,
+        )
+        context.user_data["feedback_draft"] = draft
+        end = datetime.now(ZoneInfo(profile.timezone)).date()
+    else:
+        draft = FeedbackDraft(secrets.token_hex(4))
+        context.user_data["feedback_draft"] = draft
+        end = datetime.now(settings.timezone).date()
     await _offer_workouts(
         update.effective_message, context, draft, _workout_window(end), auto_select=True
     )
@@ -333,6 +588,11 @@ async def _feedback_callback(
         )
         return
     if draft.stage == "saving":
+        return
+    if not await _draft_is_current(update, context, draft):
+        await query.edit_message_text(
+            "Этот выбор уже неактуален. Запустите /feedback заново."
+        )
         return
     if action == "cancel":
         context.user_data.pop("feedback_draft", None)
@@ -385,8 +645,7 @@ async def _feedback_callback(
 async def _show_feedback_options(
     target, context: ContextTypes.DEFAULT_TYPE, draft: FeedbackDraft, workout: Workout
 ) -> None:
-    settings: Settings = context.application.bot_data["settings"]
-    today = datetime.now(settings.timezone).date()
+    today = datetime.now(_draft_timezone(context, draft)).date()
     draft.workout = workout
     draft.feeling = None
     draft.exertion = None
@@ -414,22 +673,59 @@ async def _save_feedback(query, context, draft: FeedbackDraft) -> None:
     if draft.feeling is None or draft.exertion is None:
         return
     draft.stage = "saving"
-    client: TrainingEnduranceClient = context.application.bot_data["training_client"]
-    try:
-        await client.update_feedback(
-            draft.workout,
-            feeling_score=draft.feeling.api_value,
-            exertion_score=draft.exertion.api_value,
-        )
-    except TrainingEnduranceError:
-        draft.stage = "preview"
-        await query.edit_message_text(
-            "Не удалось сохранить оценку. Проверьте сессию и повторите попытку.",
-            reply_markup=_draft_keyboard(
-                draft, [("Сохранить", "confirm"), ("Выбрать заново", "restart")]
-            ),
-        )
-        return
+    settings: Settings = context.application.bot_data["settings"]
+    if _oauth_enabled(settings):
+        workout = draft.workout
+        if workout is None or draft.candidates.get(workout.id) != workout:
+            draft.stage = "preview"
+            await query.edit_message_text(
+                "Выбранная тренировка неактуальна. Запустите /feedback заново."
+            )
+            return
+        access, error_text = await _oauth_draft_access(context, draft)
+        if access is None or workout.user_id != access.external_id:
+            draft.stage = "preview"
+            await query.edit_message_text(
+                error_text
+                or "Выбранная тренировка неактуальна. Запустите /feedback заново."
+            )
+            return
+        client = TrainingEnduranceClient(bearer_token=access.access_token)
+        try:
+            await client.update_feedback(
+                workout,
+                feeling_score=draft.feeling.api_value,
+                exertion_score=draft.exertion.api_value,
+            )
+        except TrainingEnduranceError:
+            draft.stage = "preview"
+            await query.edit_message_text(
+                "Не удалось сохранить оценку Training Endurance. "
+                "Проверьте подключение и повторите попытку.",
+                reply_markup=_draft_keyboard(
+                    draft,
+                    [("Сохранить", "confirm"), ("Выбрать заново", "restart")],
+                ),
+            )
+            return
+    else:
+        client = context.application.bot_data["training_client"]
+        try:
+            await client.update_feedback(
+                draft.workout,
+                feeling_score=draft.feeling.api_value,
+                exertion_score=draft.exertion.api_value,
+            )
+        except TrainingEnduranceError:
+            draft.stage = "preview"
+            await query.edit_message_text(
+                "Не удалось сохранить оценку. Проверьте сессию и повторите попытку.",
+                reply_markup=_draft_keyboard(
+                    draft,
+                    [("Сохранить", "confirm"), ("Выбрать заново", "restart")],
+                ),
+            )
+            return
     if context.user_data.get("feedback_draft") is draft:
         context.user_data.pop("feedback_draft")
     await query.edit_message_text(
@@ -493,6 +789,29 @@ async def _send_period(
     user = update.effective_user
     if message is None or user is None:
         return
+    if _oauth_enabled(settings):
+        if not _private_chat(update):
+            await message.reply_text("Доступ к Tendura не разрешён.")
+            return
+        profile = _active_profile(context, user.id)
+        if profile is None:
+            await message.reply_text("Доступ к Tendura не разрешён.")
+            return
+        access = await _oauth_access_for(message, context, profile.id)
+        if access is None:
+            return
+        client = TrainingEnduranceClient(bearer_token=access.access_token)
+        get_workouts = GetWorkouts(client, user_id=access.external_id)
+        try:
+            workouts = await get_workouts.execute(dates)
+        except TrainingEnduranceError:
+            await message.reply_text(
+                "Не удалось получить тренировки Training Endurance. "
+                "Проверьте подключение и повторите попытку."
+            )
+            return
+        await message.reply_text(format_workouts(workouts), parse_mode=ParseMode.HTML)
+        return
     if user.id != settings.allowed_telegram_id:
         await message.reply_text("Доступ к Tendura не разрешён.")
         return
@@ -506,11 +825,34 @@ async def _send_period(
 
 
 async def _comment_coros(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    settings: Settings = context.application.bot_data["settings"]
+    if _oauth_enabled(settings):
+        user = getattr(update, "effective_user", None)
+        if user is None or user.id != settings.allowed_telegram_id:
+            await _reply_text(update, "Команда доступна только владельцу.")
+            return
     if not await _allowed(update, context):
         return
-    settings: Settings = context.application.bot_data["settings"]
-    today = datetime.now(settings.timezone).date()
-    draft = _start_comment_draft(context, None)
+    if _oauth_enabled(settings):
+        profile = _active_profile(context, update.effective_user.id)
+        if profile is None:
+            return
+        access = await _oauth_access_for(
+            update.effective_message, context, profile.id
+        )
+        if access is None:
+            return
+        today = datetime.now(ZoneInfo(profile.timezone)).date()
+        draft = _start_comment_draft(
+            context,
+            None,
+            profile_id=profile.id,
+            connection_version=access.version,
+            athlete_id=access.external_id,
+        )
+    else:
+        today = datetime.now(settings.timezone).date()
+        draft = _start_comment_draft(context, None)
     draft.from_coros = True
     await _offer_workouts(update.effective_message, context, draft, _workout_window(today))
 
@@ -565,7 +907,7 @@ async def _offer_coros_activities(target, context, draft: CommentDraft, workout:
 async def _show_coros_choices(
     target, context, draft: CommentDraft, text: str, *, retry_key: str | None = None
 ) -> None:
-    settings: Settings = context.application.bot_data["settings"]
+    timezone = _draft_timezone(context, draft)
     buttons = []
     if retry_key:
         buttons.append((_COROS_RETRY, f"coros:{retry_key}"))
@@ -574,7 +916,7 @@ async def _show_coros_choices(
             break
         parts = [f"{number}. {activity.title}"]
         if activity.start_timestamp is not None:
-            parts.append(f"{datetime.fromtimestamp(activity.start_timestamp, settings.timezone):%H:%M}")
+            parts.append(f"{datetime.fromtimestamp(activity.start_timestamp, timezone):%H:%M}")
         if activity.duration_seconds is not None:
             parts.append(str(timedelta(seconds=activity.duration_seconds)))
         if activity.distance_meters is not None:
@@ -607,17 +949,47 @@ async def _prepare_comment(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
     message = update.effective_message
     settings: Settings = context.application.bot_data["settings"]
-    draft = _start_comment_draft(context, " ".join(context.args or ()) or None)
-    end = datetime.now(settings.timezone).date()
+    text = " ".join(context.args or ()) or None
+    if _oauth_enabled(settings):
+        profile = _active_profile(context, update.effective_user.id)
+        if profile is None:
+            return
+        access = await _oauth_access_for(message, context, profile.id)
+        if access is None:
+            return
+        draft = _start_comment_draft(
+            context,
+            text,
+            profile_id=profile.id,
+            connection_version=access.version,
+            athlete_id=access.external_id,
+        )
+        end = datetime.now(ZoneInfo(profile.timezone)).date()
+    else:
+        draft = _start_comment_draft(context, text)
+        end = datetime.now(settings.timezone).date()
     await _offer_workouts(
         message, context, draft, _workout_window(end), auto_select=True
     )
 
 
 def _start_comment_draft(
-    context: ContextTypes.DEFAULT_TYPE, text: str | None, *, source: str | None = None
+    context: ContextTypes.DEFAULT_TYPE,
+    text: str | None,
+    *,
+    source: str | None = None,
+    profile_id: int | None = None,
+    connection_version: int | None = None,
+    athlete_id: str | None = None,
 ) -> CommentDraft:
-    draft = CommentDraft(secrets.token_hex(4), text, source)
+    draft = CommentDraft(
+        secrets.token_hex(4),
+        text,
+        source,
+        profile_id=profile_id,
+        connection_version=connection_version,
+        athlete_id=athlete_id,
+    )
     context.user_data["comment_draft"] = draft
     return draft
 
@@ -636,14 +1008,30 @@ async def _offer_workouts(
     auto_select: bool = False,
 ) -> None:
     settings: Settings = context.application.bot_data["settings"]
-    client: TrainingEnduranceClient = context.application.bot_data["training_client"]
-    today = datetime.now(settings.timezone).date()
+    today = datetime.now(_draft_timezone(context, draft)).date()
     draft.stage = "select"
     draft.candidates = {}
     try:
-        workouts = await client.workouts(
-            user_id=settings.training_endurance_user_id or "", dates=dates
-        )
+        if _context_oauth_enabled(context):
+            access, error_text = await _oauth_draft_access(context, draft)
+            if access is None:
+                await _send(target, error_text or "Черновик устарел.")
+                return
+            client = TrainingEnduranceClient(bearer_token=access.access_token)
+            entries = await GetWorkouts(
+                client, user_id=access.external_id
+            ).execute(dates)
+            workouts = [
+                item
+                for item in entries
+                if isinstance(item, Workout)
+                and item.user_id == access.external_id
+            ]
+        else:
+            client = context.application.bot_data["training_client"]
+            workouts = await client.workouts(
+                user_id=settings.training_endurance_user_id or "", dates=dates
+            )
     except TrainingEnduranceError:
         await _send(
             target,
@@ -750,16 +1138,20 @@ async def _handle_selection_action(
     """Обрабатывает общие кнопки выбора тренировки; повтор в текущем диалоге игнорируется."""
     if action == "pick":
         if draft.stage == "select" and value in draft.candidates:
-            await _select_workout(query, context, draft, draft.candidates[value])
+            workout = draft.candidates[value]
+            if _context_oauth_enabled(context) and (
+                draft.athlete_id is None or workout.user_id != draft.athlete_id
+            ):
+                return True
+            await _select_workout(query, context, draft, workout)
         return True
     if action not in ("days", "date"):
         return False
-    settings: Settings = context.application.bot_data["settings"]
     try:
         day = date.fromisoformat(value)
     except ValueError:
         return True
-    if day > datetime.now(settings.timezone).date():
+    if day > datetime.now(_draft_timezone(context, draft)).date():
         return True
     draft.workout = None
     if action == "days":
@@ -788,6 +1180,11 @@ async def _comment_callback(
     # Повторное нажатие в текущем диалоге не должно затирать уже показанный экран.
     if draft.stage == "saving":
         return
+    if not await _draft_is_current(update, context, draft):
+        await query.edit_message_text(
+            "Этот выбор уже неактуален. Запустите /comment или /comment_coros заново."
+        )
+        return
     if action == "cancel":
         context.user_data.pop("comment_draft", None)
         await query.edit_message_text("Подготовка отчёта отменена.")
@@ -812,8 +1209,7 @@ async def _comment_callback(
             return
         result = await _save_comment(context, draft)
         if draft.stage == "preview":
-            settings: Settings = context.application.bot_data["settings"]
-            today = datetime.now(settings.timezone).date()
+            today = datetime.now(_draft_timezone(context, draft)).date()
             await query.edit_message_text(
                 result, reply_markup=_comment_preview_keyboard(draft, today=today)
             )
@@ -861,8 +1257,7 @@ async def _send(target, text: str, reply_markup=None, **kwargs) -> None:
 async def _show_comment_preview(
     target, context: ContextTypes.DEFAULT_TYPE, draft: CommentDraft
 ) -> None:
-    settings: Settings = context.application.bot_data["settings"]
-    today = datetime.now(settings.timezone).date()
+    today = datetime.now(_draft_timezone(context, draft)).date()
     workout = draft.workout
     draft.stage = "preview"
     draft.preview_version += 1
@@ -897,6 +1292,11 @@ async def _confirm_comment(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not isinstance(draft, CommentDraft) or draft.stage != "preview":
         await message.reply_text("Нет подготовленного отчёта.")
         return
+    if not await _draft_is_current(update, context, draft):
+        await message.reply_text(
+            "Подготовленный отчёт устарел. Подготовьте отчёт заново."
+        )
+        return
     await message.reply_text(await _save_comment(context, draft))
 
 
@@ -905,12 +1305,31 @@ async def _save_comment(context: ContextTypes.DEFAULT_TYPE, draft: CommentDraft)
     if workout is None or draft.candidates.get(workout.id) != workout or not draft.text:
         return "Выбранная тренировка неактуальна. Подготовьте отчёт заново."
     draft.stage = "saving"
-    client: TrainingEnduranceClient = context.application.bot_data["training_client"]
-    try:
-        await client.update_comment(workout, draft.text)
-    except TrainingEnduranceError:
-        draft.stage = "preview"
-        return "Не удалось сохранить отчёт. Проверьте сессию и повторите отправку или отмените."
+    settings: Settings = context.application.bot_data["settings"]
+    if _oauth_enabled(settings):
+        access, error_text = await _oauth_draft_access(context, draft)
+        if access is None:
+            draft.stage = "preview"
+            return error_text or "Черновик устарел. Подготовьте отчёт заново."
+        if workout.user_id != access.external_id:
+            draft.stage = "preview"
+            return "Выбранная тренировка неактуальна. Подготовьте отчёт заново."
+        client = TrainingEnduranceClient(bearer_token=access.access_token)
+        try:
+            await client.update_comment(workout, draft.text)
+        except TrainingEnduranceError:
+            draft.stage = "preview"
+            return (
+                "Не удалось сохранить отчёт Training Endurance. "
+                "Проверьте подключение и повторите отправку или отмените."
+            )
+    else:
+        client = context.application.bot_data["training_client"]
+        try:
+            await client.update_comment(workout, draft.text)
+        except TrainingEnduranceError:
+            draft.stage = "preview"
+            return "Не удалось сохранить отчёт. Проверьте сессию и повторите отправку или отмените."
     if context.user_data.get("comment_draft") is draft:
         context.user_data.pop("comment_draft")
     return "Отчёт спортсмена сохранён."
@@ -933,6 +1352,11 @@ async def _edit_comment(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not isinstance(draft, CommentDraft) or draft.stage not in ("preview", "text"):
         await message.reply_text("Нет подготовленного отчёта для редактирования.")
         return
+    if not await _draft_is_current(update, context, draft):
+        await message.reply_text(
+            "Подготовленный отчёт устарел. Подготовьте отчёт заново."
+        )
+        return
     draft.stage = "text"
     await message.reply_text("Отправьте новый текст отчёта обычным сообщением.")
 
@@ -948,16 +1372,31 @@ async def _receive_comment_text(
     message = update.effective_message
     if message is None or not message.text:
         return
+    if not await _draft_is_current(update, context, draft):
+        await message.reply_text(
+            "Подготовленный отчёт устарел. Подготовьте отчёт заново."
+        )
+        return
     draft.text = message.text
     await _show_comment_preview(message, context, draft)
 
 
 async def _allowed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    user = update.effective_user
-    message = update.effective_message
+    user = getattr(update, "effective_user", None)
+    message = getattr(update, "effective_message", None)
     settings: Settings = context.application.bot_data["settings"]
     if user is None or message is None:
         return False
+    if _oauth_enabled(settings):
+        if not _private_chat(update):
+            await message.reply_text(
+                "Действие доступно только в личном чате с ботом."
+            )
+            return False
+        if _active_profile(context, user.id) is None:
+            await message.reply_text("Доступ к Tendura не разрешён.")
+            return False
+        return True
     if user.id == settings.allowed_telegram_id:
         return True
     await message.reply_text("Доступ к Tendura не разрешён.")
