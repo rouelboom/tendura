@@ -843,6 +843,39 @@ class ProfileStoreTest(unittest.TestCase):
             ),
         )
 
+    def test_profile_deletion_and_purge_remove_delivery_marks(self) -> None:
+        first = self.create_profile(1001)
+        second = self.create_profile(1002)
+        state = NotificationState(self.path)
+        state.mark_delivered(first.id, "daily", date(2026, 7, 21))
+        state.mark_delivered(first.id, "daily", date(2026, 7, 22))
+        state.mark_delivered(second.id, "daily", date(2026, 7, 21))
+
+        self.assertTrue(
+            self.store.delete_profile_data(first.id, deleted_at=100.0)
+        )
+        self.assertEqual(
+            [(second.id, "2026-07-21")],
+            _fetchall(
+                self.path,
+                "SELECT profile_id, day FROM notification_deliveries",
+            ),
+        )
+
+        _execute(
+            self.path,
+            "UPDATE profiles SET status = 'deleted', deleted_at = 1 WHERE id = ?",
+            (second.id,),
+        )
+        self.assertEqual(1, self.store.purge_deleted_profiles(50.0))
+        self.assertEqual(
+            [],
+            _fetchall(
+                self.path,
+                "SELECT profile_id FROM notification_deliveries",
+            ),
+        )
+
     def test_invitations_are_hashed_one_time_and_refuse_invalid_states(self) -> None:
         token = "synthetic-invitation-token-one-time"
         invitation = self.store.create_invitation(

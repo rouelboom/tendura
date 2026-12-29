@@ -224,6 +224,7 @@ class ProfileStore:
             connection.execute(
                 "DELETE FROM connections WHERE profile_id = ?", (profile_id,)
             )
+            _delete_notification_deliveries(connection, (profile_id,))
             return True
 
     def purge_deleted_profiles(self, before: float) -> int:
@@ -255,6 +256,7 @@ class ProfileStore:
                 f"DELETE FROM connection_versions WHERE profile_id IN ({placeholders})",
                 ids,
             )
+            _delete_notification_deliveries(connection, ids)
             connection.execute(
                 f"DELETE FROM profiles WHERE id IN ({placeholders})", ids
             )
@@ -767,6 +769,21 @@ def _upgrade_to_3(connection: sqlite3.Connection) -> None:
             "SELECT token_hash, 0, 0, NULL, NULL, 0 FROM invitation_hashes_old"
         )
         connection.execute("DROP TABLE invitation_hashes_old")
+
+
+def _delete_notification_deliveries(
+    connection: sqlite3.Connection, profile_ids: tuple[int, ...]
+) -> None:
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master "
+        "WHERE type = 'table' AND name = 'notification_deliveries'"
+    ).fetchone() is None:
+        return
+    placeholders = ",".join("?" for _ in profile_ids)
+    connection.execute(
+        f"DELETE FROM notification_deliveries WHERE profile_id IN ({placeholders})",
+        profile_ids,
+    )
 
 
 def _hash_token(token: str) -> str:

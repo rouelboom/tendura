@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import logging
 import os
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from telegram.constants import ParseMode
 from telegram.ext import Application, ContextTypes
@@ -20,9 +22,18 @@ from tendura.coros.client import (
 from tendura.core.notification_state import NotificationState
 from tendura.telegram.formatting import format_workouts
 from tendura.training_endurance.client import TrainingEnduranceClient, TrainingEnduranceError
+from tendura.training_endurance.oauth import (
+    PROVIDER,
+    TrainingEnduranceOAuthNotConnectedError,
+)
 
 
 COROS_DELIVERY_TIMEOUT = 10
+DAILY_KIND = "daily"
+PERSONAL_DELIVERY_CONCURRENCY = 5
+FAILURE_RETRY_DELAY = 15 * 60
+_failure_retries: dict[tuple[str, int, str], tuple[date | None, float]] = {}
+logger = logging.getLogger(__name__)
 
 
 def schedule_daily_notifications(application: Application) -> None:
@@ -36,11 +47,21 @@ def schedule_daily_notifications(application: Application) -> None:
         time=settings.notification_time.replace(tzinfo=settings.timezone),
         name="coros-authorization",
     )
-    application.job_queue.run_daily(
-        _send_daily_notification,
-        time=settings.notification_time.replace(tzinfo=settings.timezone),
-        name="daily-workouts",
-    )
+    if getattr(settings, "te_oauth", None) is None:
+        application.job_queue.run_daily(
+            _send_daily_notification,
+            time=settings.notification_time.replace(tzinfo=settings.timezone),
+            name="daily-workouts",
+        )
+    else:
+        # APScheduler не запускает first=0 сразу; первый запуск нужен для догонки после рестарта.
+        application.job_queue.run_repeating(
+            _send_personal_notifications,
+            interval=60,
+            first=1,
+            name="daily-workouts",
+            job_kwargs={"max_instances": 1, "coalesce": True},
+        )
 
 
 async def _send_daily_notification(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -62,6 +83,101 @@ async def _send_daily_notification(context: ContextTypes.DEFAULT_TYPE) -> None:
         parse_mode=ParseMode.HTML,
     )
     state.mark_sent(now.date())
+
+
+async def _send_personal_notifications(context: ContextTypes.DEFAULT_TYPE) -> None:
+    application = context.application
+    settings = application.bot_data["settings"]
+    store = application.bot_data["profile_store"]
+    oauth = application.bot_data["te_oauth"]
+    state = NotificationState(settings.state_db)
+    profiles = [
+        profile
+        for profile in store.list_profiles()
+        if profile.status == "active" and profile.notifications_enabled
+    ]
+    for start in range(0, len(profiles), PERSONAL_DELIVERY_CONCURRENCY):
+        batch = profiles[start:start + PERSONAL_DELIVERY_CONCURRENCY]
+        await asyncio.gather(
+            *(
+                _deliver_personal_notification(
+                    context, settings, store, oauth, state, profile
+                )
+                for profile in batch
+            )
+        )
+
+
+async def _deliver_personal_notification(
+    context, settings, store, oauth, state, profile
+) -> None:
+    retry_key = (str(settings.state_db), profile.id, DAILY_KIND)
+    day: date | None = None
+    try:
+        now = datetime.now(ZoneInfo(profile.timezone))
+        day = now.date()
+        if now.time() < profile.notification_time:
+            return
+        if state.was_delivered(profile.id, DAILY_KIND, day):
+            _failure_retries.pop(retry_key, None)
+            return
+        retry = _failure_retries.get(retry_key)
+        if retry is not None and retry[0] == day and time.time() < retry[1]:
+            return
+        try:
+            access = await oauth.access(profile.id)
+        except TrainingEnduranceOAuthNotConnectedError:
+            return
+        client = TrainingEnduranceClient(bearer_token=access.access_token)
+        entries = await client.calendar_entries(
+            user_id=access.external_id, dates=[day]
+        )
+        current = _current_delivery_target(
+            store, state, profile, access, day
+        )
+        if current is None:
+            return
+        await context.bot.send_message(
+            chat_id=current.telegram_id,
+            text=format_workouts(entries),
+            parse_mode=ParseMode.HTML,
+        )
+        state.mark_delivered(profile.id, DAILY_KIND, day)
+        _failure_retries.pop(retry_key, None)
+    except Exception as error:
+        _failure_retries[retry_key] = (
+            day,
+            time.time() + FAILURE_RETRY_DELAY,
+        )
+        logger.warning(
+            "Не удалось доставить ежедневное уведомление профилю %s: %s",
+            profile.id,
+            type(error).__name__,
+        )
+
+
+def _current_delivery_target(store, state, profile, access, day):
+    current = store.get_profile(profile.id)
+    if (
+        current is None
+        or current.status != "active"
+        or not current.notifications_enabled
+        or current.telegram_id != profile.telegram_id
+    ):
+        return None
+    now = datetime.now(ZoneInfo(current.timezone))
+    if now.date() != day or now.time() < current.notification_time:
+        return None
+    if state.was_delivered(current.id, DAILY_KIND, day):
+        return None
+    connection = store.load_connection(current.id, PROVIDER)
+    if (
+        connection is None
+        or connection.version != access.version
+        or connection.external_id != access.external_id
+    ):
+        return None
+    return current
 
 
 @asynccontextmanager

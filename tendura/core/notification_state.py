@@ -26,6 +26,33 @@ class NotificationState:
                 (day.isoformat(),),
             )
 
+    def was_delivered(self, profile_id: int, kind: str, day: date) -> bool:
+        with self._connection() as connection:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS notification_deliveries "
+                "(profile_id INTEGER NOT NULL, kind TEXT NOT NULL, day TEXT NOT NULL, "
+                "PRIMARY KEY (profile_id, kind, day))"
+            )
+            row = connection.execute(
+                "SELECT 1 FROM notification_deliveries "
+                "WHERE profile_id = ? AND kind = ? AND day = ?",
+                (profile_id, kind, day.isoformat()),
+            ).fetchone()
+        return row is not None
+
+    def mark_delivered(self, profile_id: int, kind: str, day: date) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS notification_deliveries "
+                "(profile_id INTEGER NOT NULL, kind TEXT NOT NULL, day TEXT NOT NULL, "
+                "PRIMARY KEY (profile_id, kind, day))"
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO notification_deliveries(profile_id, kind, day) "
+                "VALUES (?, ?, ?)",
+                (profile_id, kind, day.isoformat()),
+            )
+
     def coros_transition(self, category: str, now: float, since: float | None = None) -> bool:
         """Сохранить состояние и определить, нужно ли отправить уведомление."""
         if category == "unknown":
