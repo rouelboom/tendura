@@ -28,6 +28,7 @@ from tendura.telegram.accounts import (
     delete_command,
     disconnect_command,
     invite_command,
+    invite_shared_command,
     notifications_off_command,
     notifications_on_command,
     profile_command,
@@ -309,6 +310,102 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("отозвано", status_text)
         self.assertNotIn(invitations[0].token_hash, status_text)
+
+    async def test_owner_shared_invite_link_accepts_many_users_and_revokes(self) -> None:
+        with patch("tendura.telegram.accounts.time.time", return_value=1000.0):
+            text, _ = await self._command(
+                invite_shared_command, self._context(user_id=1)
+            )
+        match = re.search(
+            r"https://t\.me/tendura_bot\?start=([A-Za-z0-9_-]+)", text
+        )
+        self.assertIsNotNone(match)
+        token = match.group(1)
+        invitation_id = int(re.search(r"№(\d+)", text).group(1))
+        self.assertIn("24", text)
+        self.assertIn("Общая", text)
+        self.assertNotIn("Одноразовая", text)
+        self.assertNotIn(token.encode("utf-8"), self.state_db.read_bytes())
+        invitation = self.store.list_invitations()[0]
+        self.assertEqual("shared", invitation.kind)
+        self.assertEqual(
+            hashlib.sha256(token.encode("utf-8")).hexdigest(),
+            invitation.token_hash,
+        )
+        self.assertEqual(1000.0 + 86400, invitation.expires_at)
+
+        text, _ = await self._command(
+            invite_shared_command, self._context(user_id=42), user_id=42
+        )
+        self.assertIn("только владельцу", text)
+        self.assertEqual(1, len(self.store.list_invitations()))
+
+        for telegram_id in (1001, 1002):
+            with patch("tendura.telegram.accounts.time.time", return_value=1100.0):
+                text, markup = await self._command(
+                    start_command,
+                    self._context(user_id=telegram_id, args=(token,)),
+                    user_id=telegram_id,
+                )
+            self.assertEqual(accounts.PRE_CONNECT_GREETING, text)
+            self.assertIsInstance(markup, ReplyKeyboardMarkup)
+            self.assertEqual(
+                [[accounts.CONNECT_LABEL]],
+                [[button.text for button in row] for row in markup.keyboard],
+            )
+        with patch("tendura.telegram.accounts.time.time", return_value=1200.0):
+            repeated_text, _ = await self._command(
+                start_command,
+                self._context(user_id=1001, args=(token,)),
+                user_id=1001,
+            )
+        self.assertEqual(accounts.PRE_CONNECT_GREETING, repeated_text)
+        profiles = [
+            profile
+            for profile in self.store.list_profiles()
+            if profile.telegram_id in (1001, 1002)
+        ]
+        self.assertEqual({1001, 1002}, {profile.telegram_id for profile in profiles})
+        self.assertEqual(2, len(profiles))
+        self.assertEqual(2, self.store.list_invitations()[0].claimed_count)
+
+        with patch("tendura.telegram.accounts.time.time", return_value=1200.0):
+            status_text, _ = await self._command(
+                status_command, self._context(user_id=1)
+            )
+        self.assertIn(
+            f"№{invitation_id} — активно, участников: 2, до ",
+            status_text,
+        )
+
+        text, _ = await self._command(
+            revoke_command,
+            self._context(user_id=1, args=(str(invitation_id),)),
+        )
+        self.assertIn("отозвано", text)
+        with patch("tendura.telegram.accounts.time.time", return_value=1300.0):
+            new_text, _ = await self._command(
+                start_command,
+                self._context(user_id=1003, args=(token,)),
+                user_id=1003,
+            )
+        self.assertIn("отозвано", new_text)
+        self.assertIsNone(self.store.get_profile_by_telegram_id(1003))
+
+        existing_text, _ = await self._command(
+            start_command,
+            self._context(user_id=1001),
+            user_id=1001,
+        )
+        self.assertEqual(accounts.PRE_CONNECT_GREETING, existing_text)
+        with patch("tendura.telegram.accounts.time.time", return_value=1300.0):
+            status_text, _ = await self._command(
+                status_command, self._context(user_id=1)
+            )
+        self.assertIn(
+            f"№{invitation_id} — отозвано, участников: 2, до ",
+            status_text,
+        )
 
     async def test_start_claims_invitation_and_handles_all_refusals(self) -> None:
         self.store.create_invitation(

@@ -959,6 +959,185 @@ class ProfileStoreTest(unittest.TestCase):
             _fetchall(self.path, "SELECT claimed_by FROM invitation_hashes"),
         )
 
+    def test_shared_invitation_claims_many_and_revoke_blocks_new_claims(self) -> None:
+        token = "synthetic-shared-invitation"
+        invitation = self.store.create_invitation(
+            token, created_at=1000.0, expires_at=2000.0, kind="shared"
+        )
+        self.assertEqual("shared", invitation.kind)
+        self.assertIsNone(invitation.claimed_by)
+
+        first = self.store.claim_invitation(token, 1001, now=1100.0)
+        second = self.store.claim_invitation(token, 1002, now=1200.0)
+        self.assertEqual("created", first.outcome)
+        self.assertEqual("created", second.outcome)
+        self.assertEqual(1001, first.profile.telegram_id)
+        self.assertEqual(1002, second.profile.telegram_id)
+
+        repeated = self.store.claim_invitation(token, 1001, now=1300.0)
+        self.assertEqual("already_registered", repeated.outcome)
+        self.assertEqual(first.profile, repeated.profile)
+        self.assertEqual(2, len(self.store.list_profiles()))
+
+        listed = self.store.list_invitations()[0]
+        self.assertEqual("shared", listed.kind)
+        self.assertIsNone(listed.claimed_by)
+        self.assertEqual(2, listed.claimed_count)
+        self.assertEqual(
+            "blocked",
+            self._claim_after_status(token, 1002, "blocked"),
+        )
+        self.assertEqual(
+            "deleted",
+            self._claim_after_status(token, 1001, "deleted"),
+        )
+
+        self.assertTrue(self.store.revoke_invitation(invitation.id, now=1400.0))
+        self.assertFalse(self.store.revoke_invitation(invitation.id, now=1500.0))
+        revoked = self.store.claim_invitation(token, 1003, now=1600.0)
+        self.assertEqual("revoked", revoked.outcome)
+        self.assertIsNone(self.store.get_profile_by_telegram_id(1003))
+        self.assertEqual(
+            [(1001, 1100.0), (1002, 1200.0)],
+            _fetchall(
+                self.path,
+                "SELECT telegram_id, claimed_at FROM invitation_claims "
+                "WHERE invitation_id = ? ORDER BY telegram_id",
+                (invitation.id,),
+            ),
+        )
+
+    def _claim_after_status(self, token: str, telegram_id: int, status: str) -> str:
+        profile = self.store.get_profile_by_telegram_id(telegram_id)
+        self.store.set_profile_status(profile.id, status)
+        return self.store.claim_invitation(
+            token, telegram_id, now=1350.0
+        ).outcome
+
+    def test_shared_invitation_race_with_three_connections_creates_all_profiles(
+        self,
+    ) -> None:
+        token = "synthetic-shared-race-invitation"
+        self.store.create_invitation(
+            token, created_at=1000.0, expires_at=5000.0, kind="shared"
+        )
+        barrier = threading.Barrier(3)
+        path = self.path
+
+        def claim(telegram_id: int):
+            store = ProfileStore(path, key=KEY, key_version=1)
+            barrier.wait()
+            return store.claim_invitation(token, telegram_id, now=2000.0)
+
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            results = list(executor.map(claim, (1001, 1002, 1003)))
+        self.assertEqual(["created", "created", "created"], [r.outcome for r in results])
+        self.assertEqual(
+            [(1001,), (1002,), (1003,)],
+            _fetchall(self.path, "SELECT telegram_id FROM profiles ORDER BY telegram_id"),
+        )
+        self.assertEqual(3, self.store.list_invitations()[0].claimed_count)
+
+    def test_purge_removes_only_shared_claim_and_keeps_shared_link_active(self) -> None:
+        shared = self.store.create_invitation(
+            "shared-purge-token",
+            created_at=1000.0,
+            expires_at=5000.0,
+            kind="shared",
+        )
+        single = self.store.create_invitation(
+            "single-purge-token", created_at=1000.0, expires_at=5000.0
+        )
+        first = self.store.claim_invitation(
+            "shared-purge-token", 1001, now=1100.0
+        ).profile
+        self.store.claim_invitation("shared-purge-token", 1002, now=1100.0)
+        single_profile = self.store.claim_invitation(
+            "single-purge-token", 1003, now=1100.0
+        ).profile
+        self.store.delete_profile_data(first.id, deleted_at=100.0)
+        self.store.delete_profile_data(single_profile.id, deleted_at=100.0)
+
+        self.assertEqual(2, self.store.purge_deleted_profiles(200.0))
+        invitations = {invitation.id: invitation for invitation in self.store.list_invitations()}
+        self.assertIn(shared.id, invitations)
+        self.assertEqual(1, invitations[shared.id].claimed_count)
+        self.assertNotIn(single.id, invitations)
+        self.assertEqual(
+            [(shared.id, 1002)],
+            _fetchall(
+                self.path,
+                "SELECT invitation_id, telegram_id FROM invitation_claims",
+            ),
+        )
+        replacement = self.store.claim_invitation(
+            "shared-purge-token", 1004, now=1500.0
+        )
+        self.assertEqual("created", replacement.outcome)
+        self.assertEqual(2, self.store.list_invitations()[0].claimed_count)
+
+    def test_migrates_schema_four_and_backfills_invitation_claims(self) -> None:
+        invitation = self.store.create_invitation(
+            "legacy-claimed-v4", created_at=1000.0, expires_at=5000.0
+        )
+        profile = self.store.claim_invitation(
+            "legacy-claimed-v4", 1001, now=1500.0
+        ).profile
+        self.assertIsNotNone(profile)
+        _execute(self.path, "DROP TABLE invitation_claims")
+        _execute(
+            self.path,
+            "ALTER TABLE invitation_hashes RENAME TO invitation_hashes_v5",
+        )
+        _execute(
+            self.path,
+            "CREATE TABLE invitation_hashes ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "token_hash TEXT NOT NULL UNIQUE, "
+            "created_at REAL NOT NULL, "
+            "expires_at REAL NOT NULL, "
+            "claimed_by INTEGER, "
+            "claimed_at REAL, "
+            "revoked_at REAL)",
+        )
+        _execute(
+            self.path,
+            "INSERT INTO invitation_hashes "
+            "(id, token_hash, created_at, expires_at, claimed_by, claimed_at, "
+            "revoked_at) "
+            "SELECT id, token_hash, created_at, expires_at, claimed_by, "
+            "claimed_at, revoked_at FROM invitation_hashes_v5",
+        )
+        _execute(self.path, "DROP TABLE invitation_hashes_v5")
+        _execute(
+            self.path,
+            "UPDATE schema_version SET version = 4 WHERE id = 1",
+        )
+
+        migrated = ProfileStore(self.path, key=KEY, key_version=1)
+        listings = migrated.list_invitations()
+        self.assertEqual(
+            [(1, SCHEMA_VERSION)],
+            _fetchall(self.path, "SELECT id, version FROM schema_version"),
+        )
+        listed = listings[0]
+        self.assertEqual("single", listed.kind)
+        self.assertEqual(1, listed.claimed_count)
+        self.assertEqual(
+            [(invitation.id, 1001, 1500.0)],
+            _fetchall(
+                self.path,
+                "SELECT invitation_id, telegram_id, claimed_at "
+                "FROM invitation_claims",
+            ),
+        )
+        self.assertEqual(
+            "claimed",
+            migrated.claim_invitation(
+                "legacy-claimed-v4", 1002, now=1600.0
+            ).outcome,
+        )
+
     def test_profile_settings_delete_and_retention_cleanup(self) -> None:
         profile = self.create_profile(1001)
         self.save_connection(profile.id, "training_endurance", "te-1")

@@ -14,9 +14,10 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _KEY_SIZE = 32
 _NONCE_SIZE = 12
+_INVITATION_KINDS = ("single", "shared")
 
 _CONNECTION_VERSIONS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS connection_versions (
@@ -35,8 +36,24 @@ CREATE TABLE IF NOT EXISTS invitation_hashes (
     expires_at REAL NOT NULL,
     claimed_by INTEGER,
     claimed_at REAL,
-    revoked_at REAL
+    revoked_at REAL,
+    kind TEXT NOT NULL DEFAULT 'single'
+        CHECK (kind IN ('single', 'shared'))
 )
+"""
+
+_INVITATION_CLAIMS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS invitation_claims (
+    invitation_id INTEGER NOT NULL REFERENCES invitation_hashes(id),
+    telegram_id INTEGER NOT NULL,
+    claimed_at REAL NOT NULL,
+    PRIMARY KEY (invitation_id, telegram_id)
+)
+"""
+
+_INVITATION_CLAIMS_INDEX_SCHEMA = """
+CREATE INDEX IF NOT EXISTS invitation_claims_telegram_id
+ON invitation_claims (telegram_id)
 """
 
 _OWNER_PROFILE_MIGRATIONS_SCHEMA = """
@@ -80,6 +97,8 @@ _SCHEMA = (
     """,
     _CONNECTION_VERSIONS_SCHEMA,
     _INVITATION_HASHES_SCHEMA,
+    _INVITATION_CLAIMS_SCHEMA,
+    _INVITATION_CLAIMS_INDEX_SCHEMA,
     _OWNER_PROFILE_MIGRATIONS_SCHEMA,
 )
 
@@ -112,6 +131,8 @@ class Invitation:
     claimed_by: int | None
     claimed_at: float | None
     revoked_at: float | None
+    kind: str = "single"
+    claimed_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -318,10 +339,16 @@ class ProfileStore:
             )
             if stale_telegram_ids:
                 tg_placeholders = ",".join("?" for _ in stale_telegram_ids)
+                stale_ids = tuple(stale_telegram_ids)
+                connection.execute(
+                    f"DELETE FROM invitation_claims "
+                    f"WHERE telegram_id IN ({tg_placeholders})",
+                    stale_ids,
+                )
                 connection.execute(
                     f"DELETE FROM invitation_hashes "
-                    f"WHERE claimed_by IN ({tg_placeholders})",
-                    tuple(stale_telegram_ids),
+                    f"WHERE kind = 'single' AND claimed_by IN ({tg_placeholders})",
+                    stale_ids,
                 )
             return len(stale_profiles)
 
@@ -603,15 +630,23 @@ class ProfileStore:
         return token_hash
 
     def create_invitation(
-        self, token: str, *, created_at: float, expires_at: float
+        self,
+        token: str,
+        *,
+        created_at: float,
+        expires_at: float,
+        kind: str = "single",
     ) -> Invitation:
+        if kind not in _INVITATION_KINDS:
+            raise ValueError("Неизвестный тип приглашения")
         token_hash = _hash_token(token)
         with self._connection() as connection, _transaction(connection):
             cursor = connection.execute(
                 "INSERT INTO invitation_hashes "
-                "(token_hash, created_at, expires_at, claimed_by, claimed_at, revoked_at) "
-                "VALUES (?, ?, ?, NULL, NULL, NULL)",
-                (token_hash, created_at, expires_at),
+                "(token_hash, created_at, expires_at, claimed_by, claimed_at, "
+                "revoked_at, kind) "
+                "VALUES (?, ?, ?, NULL, NULL, NULL, ?)",
+                (token_hash, created_at, expires_at, kind),
             )
             invitation_id = cursor.lastrowid
         return Invitation(
@@ -622,13 +657,16 @@ class ProfileStore:
             claimed_by=None,
             claimed_at=None,
             revoked_at=None,
+            kind=kind,
+            claimed_count=0,
         )
 
     def revoke_invitation(self, invitation_id: int, *, now: float) -> bool:
         with self._connection() as connection, _transaction(connection):
             cursor = connection.execute(
                 "UPDATE invitation_hashes SET revoked_at = ? "
-                "WHERE id = ? AND claimed_by IS NULL AND revoked_at IS NULL",
+                "WHERE id = ? AND revoked_at IS NULL "
+                "AND (kind = 'shared' OR claimed_by IS NULL)",
                 (now, invitation_id),
             )
             return cursor.rowcount > 0
@@ -636,8 +674,11 @@ class ProfileStore:
     def list_invitations(self) -> list[Invitation]:
         with self._connection() as connection:
             rows = connection.execute(
-                "SELECT id, token_hash, created_at, expires_at, claimed_by, "
-                "claimed_at, revoked_at FROM invitation_hashes ORDER BY id"
+                "SELECT h.id, h.token_hash, h.created_at, h.expires_at, "
+                "h.claimed_by, h.claimed_at, h.revoked_at, h.kind, "
+                "(SELECT COUNT(*) FROM invitation_claims c "
+                "WHERE c.invitation_id = h.id) "
+                "FROM invitation_hashes h ORDER BY h.id"
             ).fetchall()
         return [
             Invitation(
@@ -648,6 +689,8 @@ class ProfileStore:
                 claimed_by=row[4],
                 claimed_at=row[5],
                 revoked_at=row[6],
+                kind=row[7],
+                claimed_count=row[8],
             )
             for row in rows
         ]
@@ -665,16 +708,16 @@ class ProfileStore:
         token_hash = _hash_token(token)
         with self._connection() as connection, _transaction(connection):
             row = connection.execute(
-                "SELECT id, expires_at, claimed_by, revoked_at "
+                "SELECT id, expires_at, claimed_by, revoked_at, kind "
                 "FROM invitation_hashes WHERE token_hash = ?",
                 (token_hash,),
             ).fetchone()
             if row is None:
                 return InvitationClaim("invalid", None)
-            invitation_id, expires_at, claimed_by, revoked_at = row
+            invitation_id, expires_at, claimed_by, revoked_at, kind = row
             if revoked_at is not None:
                 return InvitationClaim("revoked", None, invitation_id)
-            if claimed_by is not None:
+            if kind == "single" and claimed_by is not None:
                 if claimed_by != telegram_id:
                     return InvitationClaim("claimed", None, invitation_id)
                 profile = _get_profile(
@@ -721,10 +764,16 @@ class ProfileStore:
                 notification_time=notification_time,
                 notifications_enabled=notifications_enabled,
             )
+            if kind == "single":
+                connection.execute(
+                    "UPDATE invitation_hashes SET claimed_by = ?, claimed_at = ? "
+                    "WHERE id = ?",
+                    (telegram_id, now, invitation_id),
+                )
             connection.execute(
-                "UPDATE invitation_hashes SET claimed_by = ?, claimed_at = ? "
-                "WHERE id = ?",
-                (telegram_id, now, invitation_id),
+                "INSERT INTO invitation_claims "
+                "(invitation_id, telegram_id, claimed_at) VALUES (?, ?, ?)",
+                (invitation_id, telegram_id, now),
             )
             return InvitationClaim("created", profile, invitation_id)
 
@@ -744,7 +793,7 @@ class ProfileStore:
         version = _schema_version(connection)
         if version == SCHEMA_VERSION:
             return
-        if version is not None and version not in (1, 2, 3):
+        if version is not None and version not in (1, 2, 3, 4):
             raise RuntimeError(f"Неподдерживаемая версия схемы хранилища: {version}")
         connection.execute("BEGIN IMMEDIATE")
         try:
@@ -756,7 +805,7 @@ class ProfileStore:
                     "INSERT INTO schema_version (id, version) VALUES (1, ?)",
                     (SCHEMA_VERSION,),
                 )
-            elif version in (1, 2, 3):
+            elif version in (1, 2, 3, 4):
                 if version == 1:
                     connection.execute(_CONNECTION_VERSIONS_SCHEMA)
                     connection.execute(
@@ -766,7 +815,9 @@ class ProfileStore:
                     )
                 if version in (1, 2):
                     _upgrade_to_3(connection)
-                connection.execute(_OWNER_PROFILE_MIGRATIONS_SCHEMA)
+                if version in (1, 2, 3):
+                    connection.execute(_OWNER_PROFILE_MIGRATIONS_SCHEMA)
+                _upgrade_to_5(connection)
                 connection.execute(
                     "UPDATE schema_version SET version = ? WHERE id = 1",
                     (SCHEMA_VERSION,),
@@ -827,6 +878,27 @@ def _upgrade_to_3(connection: sqlite3.Connection) -> None:
             "SELECT token_hash, 0, 0, NULL, NULL, 0 FROM invitation_hashes_old"
         )
         connection.execute("DROP TABLE invitation_hashes_old")
+
+
+def _upgrade_to_5(connection: sqlite3.Connection) -> None:
+    invitation_columns = {
+        row[1]
+        for row in connection.execute("PRAGMA table_info(invitation_hashes)")
+    }
+    if "kind" not in invitation_columns:
+        connection.execute(
+            "ALTER TABLE invitation_hashes "
+            "ADD COLUMN kind TEXT NOT NULL DEFAULT 'single' "
+            "CHECK (kind IN ('single', 'shared'))"
+        )
+    connection.execute(_INVITATION_CLAIMS_SCHEMA)
+    connection.execute(_INVITATION_CLAIMS_INDEX_SCHEMA)
+    connection.execute(
+        "INSERT OR IGNORE INTO invitation_claims "
+        "(invitation_id, telegram_id, claimed_at) "
+        "SELECT id, claimed_by, COALESCE(claimed_at, created_at) "
+        "FROM invitation_hashes WHERE claimed_by IS NOT NULL"
+    )
 
 
 def _delete_notification_deliveries(

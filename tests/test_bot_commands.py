@@ -163,6 +163,7 @@ class BotCommandsTest(unittest.TestCase):
             for command in handler.commands
         }
         self.assertNotIn("invite", commands)
+        self.assertNotIn("invite_shared", commands)
         self.assertNotIn("profile", commands)
         self.assertFalse(
             any(
@@ -199,6 +200,7 @@ class BotCommandsTest(unittest.TestCase):
             "disconnect",
             "delete",
             "invite",
+            "invite_shared",
             "revoke",
             "status",
             "block",

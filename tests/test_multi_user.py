@@ -45,6 +45,7 @@ from tendura.telegram.accounts import (
     PARTICIPANT_ACCOUNT_COMMANDS,
     connect_command,
     invite_command,
+    invite_shared_command,
     start_command,
 )
 from tendura.training_endurance.client import (
@@ -999,11 +1000,11 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, len(calls))
         participant_names = [item.command for item in calls[0].args[0]]
         self.assertNotIn("comment_coros", participant_names)
-        for admin in ("invite", "revoke", "status", "block", "unblock"):
+        for admin in ("invite", "invite_shared", "revoke", "status", "block", "unblock"):
             self.assertNotIn(admin, participant_names)
         self.assertIn("profile", participant_names)
         owner_names = [item.command for item in calls[1].args[0]]
-        for admin in ("invite", "revoke", "status", "block", "unblock"):
+        for admin in ("invite", "invite_shared", "revoke", "status", "block", "unblock"):
             self.assertIn(admin, owner_names)
         self.assertIn("comment_coros", owner_names)
         self.assertEqual(
@@ -1011,9 +1012,12 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
             [item.command for item in PARTICIPANT_ACCOUNT_COMMANDS],
         )
 
-        invite_update, invite_message = self._message_update(1002)
-        await invite_command(invite_update, runner_context)
-        self.assertIn("только владельцу", invite_message.reply_text.await_args.args[0])
+        for invite_handler in (invite_command, invite_shared_command):
+            invite_update, invite_message = self._message_update(1002)
+            await invite_handler(invite_update, runner_context)
+            self.assertIn(
+                "только владельцу", invite_message.reply_text.await_args.args[0]
+            )
         self.assertEqual([], self.store.list_invitations())
 
         # Участник не входит в COROS-обработчики, включая /cc и /cc-кнопку меню.

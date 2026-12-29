@@ -109,6 +109,7 @@ ACCOUNT_COMMANDS = (
     BotCommand("disconnect", "Отключить Training Endurance"),
     BotCommand("delete", "Удалить профиль"),
     BotCommand("invite", "Создать приглашение"),
+    BotCommand("invite_shared", "Создать общую ссылку-приглашение"),
     BotCommand("revoke", "Отозвать приглашение"),
     BotCommand("status", "Статусы приглашений и профилей"),
     BotCommand("block", "Заблокировать профиль"),
@@ -117,7 +118,8 @@ ACCOUNT_COMMANDS = (
 PARTICIPANT_ACCOUNT_COMMANDS = tuple(
     command
     for command in ACCOUNT_COMMANDS
-    if command.command not in ("invite", "revoke", "status", "block", "unblock")
+    if command.command
+    not in ("invite", "invite_shared", "revoke", "status", "block", "unblock")
 )
 
 
@@ -166,6 +168,9 @@ def setup_accounts(
     application.add_handler(CommandHandler("disconnect", disconnect_command))
     application.add_handler(CommandHandler("delete", delete_command))
     application.add_handler(CommandHandler("invite", invite_command))
+    application.add_handler(
+        CommandHandler("invite_shared", invite_shared_command)
+    )
     application.add_handler(CommandHandler("revoke", revoke_command))
     application.add_handler(CommandHandler("status", status_command))
     application.add_handler(CommandHandler("block", block_command))
@@ -387,8 +392,8 @@ async def start_command(
         else:
             await _reply(
                 update,
-                "Вы владелец Tendura. /invite — создать приглашение, "
-                "/status — статусы.",
+                "Вы владелец Tendura. /invite — одноразовое приглашение, "
+                "/invite_shared — общая ссылка, /status — статусы.",
             )
         return
     store: ProfileStore = context.application.bot_data["profile_store"]
@@ -1097,8 +1102,11 @@ async def _bot_username(context: ContextTypes.DEFAULT_TYPE) -> str | None:
     return getattr(me, "username", None)
 
 
-async def invite_command(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
+async def _create_invitation(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    kind: str,
 ) -> None:
     owner = await _require_owner(update, context)
     if owner is None:
@@ -1111,15 +1119,35 @@ async def invite_command(
     token = secrets.token_urlsafe(32)
     now = time.time()
     invitation = store.create_invitation(
-        token, created_at=now, expires_at=now + INVITATION_TTL
+        token,
+        created_at=now,
+        expires_at=now + INVITATION_TTL,
+        kind=kind,
     )
     link = f"https://t.me/{username}?start={token}"
+    label = (
+        "Общая ссылка для нескольких участников:"
+        if kind == "shared"
+        else "Одноразовая ссылка:"
+    )
     await _reply(
         update,
         f"Приглашение №{invitation.id} создано на 24 часа.\n"
-        f"Одноразовая ссылка:\n{link}\n"
+        f"{label}\n{link}\n"
         f"Отозвать: /revoke {invitation.id}",
     )
+
+
+async def invite_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    await _create_invitation(update, context, kind="single")
+
+
+async def invite_shared_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    await _create_invitation(update, context, kind="shared")
 
 
 async def revoke_command(
@@ -1145,7 +1173,7 @@ async def revoke_command(
 def _invitation_status(invitation: Invitation, now: float) -> str:
     if invitation.revoked_at is not None:
         return "отозвано"
-    if invitation.claimed_by is not None:
+    if invitation.kind == "single" and invitation.claimed_by is not None:
         return "использовано"
     if now >= invitation.expires_at:
         return "истекло"
@@ -1169,9 +1197,11 @@ async def status_command(
             expires = datetime.fromtimestamp(
                 invitation.expires_at, settings.timezone
             ).strftime("%d.%m.%Y %H:%M")
+            status = _invitation_status(invitation, now)
+            if invitation.kind == "shared":
+                status = f"{status}, участников: {invitation.claimed_count}"
             lines.append(
-                f"№{invitation.id} — {_invitation_status(invitation, now)}, "
-                f"до {expires}"
+                f"№{invitation.id} — {status}, до {expires}"
             )
     else:
         lines.append("Приглашений нет.")
