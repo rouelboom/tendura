@@ -19,8 +19,10 @@ from telegram.ext import (
 )
 
 from tendura.config import Settings
+from tendura.core.notification_state import NotificationState
 from tendura.core.profiles import Invitation, Profile, ProfileStore
 from tendura.coros.oauth import CallbackServer
+from tendura.telegram.notifications import DAILY_KIND
 from tendura.training_endurance.oauth import (
     TrainingEnduranceOAuth,
     TrainingEnduranceOAuthError,
@@ -68,9 +70,14 @@ def setup_accounts(
     store = ProfileStore(
         settings.state_db, key=te.key, key_version=te.key_version
     )
+    _ensure_owner_profile(store, settings)
     store.purge_deleted_profiles(time.time() - PROFILE_RETENTION)
     oauth = TrainingEnduranceOAuth(
-        store, client_id=te.client_id, redirect_uri=te.redirect_uri
+        store,
+        client_id=te.client_id,
+        redirect_uri=te.redirect_uri,
+        owner_telegram_id=settings.allowed_telegram_id,
+        owner_external_id=settings.training_endurance_user_id,
     )
     application.bot_data["profile_store"] = store
     application.bot_data["te_oauth"] = oauth
@@ -110,6 +117,26 @@ def setup_accounts(
         time=dt_time(3, 0, tzinfo=dt_timezone.utc),
         name="account-cleanup",
     )
+
+
+def _ensure_owner_profile(store: ProfileStore, settings: Settings) -> None:
+    owner_id = settings.allowed_telegram_id
+    if owner_id is None:
+        return
+    profile, first_transition = store.ensure_owner_profile(
+        owner_id,
+        timezone=str(settings.timezone),
+        notification_time=settings.notification_time,
+        notifications_enabled=True,
+    )
+    if not first_transition:
+        return
+    if profile is not None and profile.status == "active":
+        state = NotificationState(settings.state_db)
+        day = datetime.now(settings.timezone).date()
+        if state.was_sent(day):
+            state.mark_delivered(profile.id, DAILY_KIND, day)
+    store.finish_owner_migration(owner_id)
 
 
 async def _cleanup_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -251,6 +278,29 @@ async def start_command(
             await _reply(update, "Приглашение недействительно.")
         return
     if user.id == settings.allowed_telegram_id:
+        oauth = context.application.bot_data.get("te_oauth")
+        if oauth is not None:
+            store: ProfileStore = context.application.bot_data["profile_store"]
+            profile = store.get_profile_by_telegram_id(user.id)
+            if profile is not None:
+                if profile.status == "active":
+                    status = await oauth.status(profile.id)
+                    if (
+                        status.connection_version is not None
+                        and menu_handler is not None
+                    ):
+                        await menu_handler(update, context)
+                    else:
+                        await _show_profile(update, context, profile)
+                    return
+                if profile.status == "blocked":
+                    await _reply(
+                        update, "Профиль заблокирован. Обратитесь к администратору."
+                    )
+                    return
+                if profile.status == "deleted":
+                    await _reply(update, "Профиль удалён. Обратитесь к администратору.")
+                    return
         if menu_handler is not None:
             await menu_handler(update, context)
         else:

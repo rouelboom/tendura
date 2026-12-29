@@ -317,13 +317,15 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
         external_id: str,
         tz: str,
     ):
-        profile = self.store.create_profile(
-            telegram_id,
-            "active",
-            tz,
-            dt_time(7, 0),
-            True,
-        )
+        profile = self.store.get_profile_by_telegram_id(telegram_id)
+        if profile is None:
+            profile = self.store.create_profile(
+                telegram_id,
+                "active",
+                tz,
+                dt_time(7, 0),
+                True,
+            )
         if token:
             self.store.save_connection(
                 profile.id,
@@ -705,7 +707,7 @@ class MultiUserFlowTest(unittest.IsolatedAsyncioTestCase):
         )
         owner_update, owner_message = self._message_update(1001)
         await _today(owner_update, owner_context)
-        self.assertIn("не разрешён", owner_message.reply_text.await_args.args[0])
+        self.assertIn("не подключён", owner_message.reply_text.await_args.args[0])
         self.assertEqual([], self.requests)
         self.assertEqual([], self.mutations)
 

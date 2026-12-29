@@ -14,7 +14,7 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _KEY_SIZE = 32
 _NONCE_SIZE = 12
 
@@ -36,6 +36,12 @@ CREATE TABLE IF NOT EXISTS invitation_hashes (
     claimed_by INTEGER,
     claimed_at REAL,
     revoked_at REAL
+)
+"""
+
+_OWNER_PROFILE_MIGRATIONS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS owner_profile_migrations (
+    telegram_id INTEGER PRIMARY KEY
 )
 """
 
@@ -74,6 +80,7 @@ _SCHEMA = (
     """,
     _CONNECTION_VERSIONS_SCHEMA,
     _INVITATION_HASHES_SCHEMA,
+    _OWNER_PROFILE_MIGRATIONS_SCHEMA,
 )
 
 
@@ -162,6 +169,55 @@ class ProfileStore:
             notification_time=notification_time,
             notifications_enabled=notifications_enabled,
         )
+
+    def ensure_owner_profile(
+        self,
+        telegram_id: int,
+        *,
+        timezone: str,
+        notification_time: time,
+        notifications_enabled: bool,
+    ) -> tuple[Profile | None, bool]:
+        with self._connection() as connection, _transaction(connection):
+            migrated = connection.execute(
+                "SELECT 1 FROM owner_profile_migrations WHERE telegram_id = ?",
+                (telegram_id,),
+            ).fetchone()
+            if migrated is not None:
+                return (
+                    _get_profile(connection, "telegram_id = ?", (telegram_id,)),
+                    False,
+                )
+            profile = _get_profile(connection, "telegram_id = ?", (telegram_id,))
+            if profile is None:
+                cursor = connection.execute(
+                    "INSERT INTO profiles "
+                    "(telegram_id, status, timezone, notification_time, "
+                    "notifications_enabled) VALUES (?, 'active', ?, ?, ?)",
+                    (
+                        telegram_id,
+                        timezone,
+                        notification_time.isoformat(),
+                        int(notifications_enabled),
+                    ),
+                )
+                profile = Profile(
+                    id=cursor.lastrowid,
+                    telegram_id=telegram_id,
+                    status="active",
+                    timezone=timezone,
+                    notification_time=notification_time,
+                    notifications_enabled=notifications_enabled,
+                )
+            return profile, True
+
+    def finish_owner_migration(self, telegram_id: int) -> None:
+        with self._connection() as connection, _transaction(connection):
+            connection.execute(
+                "INSERT OR IGNORE INTO owner_profile_migrations (telegram_id) "
+                "VALUES (?)",
+                (telegram_id,),
+            )
 
     def get_profile(self, profile_id: int) -> Profile | None:
         with self._connection() as connection:
@@ -688,7 +744,7 @@ class ProfileStore:
         version = _schema_version(connection)
         if version == SCHEMA_VERSION:
             return
-        if version is not None and version not in (1, 2):
+        if version is not None and version not in (1, 2, 3):
             raise RuntimeError(f"Неподдерживаемая версия схемы хранилища: {version}")
         connection.execute("BEGIN IMMEDIATE")
         try:
@@ -700,7 +756,7 @@ class ProfileStore:
                     "INSERT INTO schema_version (id, version) VALUES (1, ?)",
                     (SCHEMA_VERSION,),
                 )
-            elif version in (1, 2):
+            elif version in (1, 2, 3):
                 if version == 1:
                     connection.execute(_CONNECTION_VERSIONS_SCHEMA)
                     connection.execute(
@@ -708,7 +764,9 @@ class ProfileStore:
                         "(profile_id, provider, version) "
                         "SELECT profile_id, provider, version FROM connections"
                     )
-                _upgrade_to_3(connection)
+                if version in (1, 2):
+                    _upgrade_to_3(connection)
+                connection.execute(_OWNER_PROFILE_MIGRATIONS_SCHEMA)
                 connection.execute(
                     "UPDATE schema_version SET version = ? WHERE id = 1",
                     (SCHEMA_VERSION,),

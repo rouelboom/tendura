@@ -119,12 +119,16 @@ class TrainingEnduranceOAuth:
         redirect_uri: str,
         http: httpx.AsyncClient | None = None,
         clock=time.time,
+        owner_telegram_id: int | None = None,
+        owner_external_id: str | None = None,
     ) -> None:
         self._store = store
         self.client_id = client_id
         self.redirect_uri = redirect_uri
         self._http = http
         self._clock = clock
+        self._owner_telegram_id = owner_telegram_id
+        self._owner_external_id = owner_external_id
         self._endpoints: tuple[str, str] | None = None
         self._current: dict[int, _Attempt] = {}
         self._states: dict[str, _Attempt] = {}
@@ -244,9 +248,13 @@ class TrainingEnduranceOAuth:
             self._discard_current(attempt.profile_id, "expired", None)
             return False
         try:
-            self._active_profile(attempt.profile_id)
+            profile = self._active_profile(attempt.profile_id)
         except TrainingEnduranceOAuthError as error:
             self._discard_current(attempt.profile_id, "failed", str(error))
+            return False
+        legacy_error = self._legacy_external_id_error(profile, external_id)
+        if legacy_error is not None:
+            self._discard_current(attempt.profile_id, "failed", legacy_error)
             return False
         attempt.stage = "awaiting_confirmation"
         attempt.expires_at = self._clock() + CONFIRMATION_TTL
@@ -497,6 +505,26 @@ class TrainingEnduranceOAuth:
                 "Профиль недоступен для Training Endurance"
             )
         return profile
+
+    def _legacy_external_id_error(
+        self, profile: Profile, external_id: str
+    ) -> str | None:
+        expected = self._owner_external_id
+        if expected is None:
+            return None
+        if profile.telegram_id == self._owner_telegram_id:
+            if external_id != expected:
+                return (
+                    "Аккаунт Training Endurance не совпадает с прежним аккаунтом "
+                    "владельца. Подключение не изменено."
+                )
+            return None
+        if external_id == expected:
+            return (
+                "Аккаунт Training Endurance владельца нельзя подключить "
+                "к другому профилю."
+            )
+        return None
 
     def _still_current(self, attempt: _Attempt) -> bool:
         return self._current.get(attempt.profile_id) is attempt
