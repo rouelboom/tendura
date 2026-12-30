@@ -164,6 +164,7 @@ class BotCommandsTest(unittest.TestCase):
         }
         self.assertNotIn("invite", commands)
         self.assertNotIn("invite_shared", commands)
+        self.assertNotIn("invite_permanent", commands)
         self.assertNotIn("profile", commands)
         self.assertFalse(
             any(
@@ -201,6 +202,7 @@ class BotCommandsTest(unittest.TestCase):
             "delete",
             "invite",
             "invite_shared",
+            "invite_permanent",
             "revoke",
             "status",
             "block",

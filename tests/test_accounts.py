@@ -311,6 +311,35 @@ class AccountsTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("отозвано", status_text)
         self.assertNotIn(invitations[0].token_hash, status_text)
 
+    async def test_permanent_invite_accepts_users_until_revoked(self) -> None:
+        handler = accounts.invite_permanent_command
+        denied, _ = await self._command(handler, self._context(user_id=42), user_id=42)
+        self.assertIn("только владельцу", denied)
+        self.assertEqual([], self.store.list_invitations())
+
+        with patch("tendura.telegram.accounts.time.time", return_value=1000.0):
+            text, _ = await self._command(handler, self._context(user_id=1))
+        self.assertIn("бессрочно", text)
+        token = re.search(r"\?start=([A-Za-z0-9_-]+)", text).group(1)
+        invitation = self.store.list_invitations()[0]
+        self.assertEqual(float("inf"), invitation.expires_at)
+
+        async def join(user_id):
+            reply, _ = await self._command(
+                start_command, self._context(user_id=user_id, args=(token,)), user_id=user_id
+            )
+            return reply
+
+        for user_id in (1001, 1002):
+            self.assertEqual(accounts.PRE_CONNECT_GREETING, await join(user_id))
+        status, _ = await self._command(status_command, self._context(user_id=1))
+        self.assertIn(f"№{invitation.id} — активно, участников: 2, бессрочно", status)
+        await self._command(
+            revoke_command, self._context(user_id=1, args=(str(invitation.id),))
+        )
+        self.assertIn("отозвано", await join(1003))
+        self.assertIsNotNone(self.store.get_profile_by_telegram_id(1001))
+
     async def test_owner_shared_invite_link_accepts_many_users_and_revokes(self) -> None:
         with patch("tendura.telegram.accounts.time.time", return_value=1000.0):
             text, _ = await self._command(

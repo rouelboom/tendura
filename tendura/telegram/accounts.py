@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import secrets
 import time
@@ -110,6 +111,7 @@ ACCOUNT_COMMANDS = (
     BotCommand("delete", "Удалить профиль"),
     BotCommand("invite", "Создать приглашение"),
     BotCommand("invite_shared", "Создать общую ссылку-приглашение"),
+    BotCommand("invite_permanent", "Создать бессрочную общую ссылку"),
     BotCommand("revoke", "Отозвать приглашение"),
     BotCommand("status", "Статусы приглашений и профилей"),
     BotCommand("block", "Заблокировать профиль"),
@@ -119,7 +121,9 @@ PARTICIPANT_ACCOUNT_COMMANDS = tuple(
     command
     for command in ACCOUNT_COMMANDS
     if command.command
-    not in ("invite", "invite_shared", "revoke", "status", "block", "unblock")
+    not in (
+        "invite", "invite_shared", "invite_permanent", "revoke", "status", "block", "unblock"
+    )
 )
 
 
@@ -170,6 +174,9 @@ def setup_accounts(
     application.add_handler(CommandHandler("invite", invite_command))
     application.add_handler(
         CommandHandler("invite_shared", invite_shared_command)
+    )
+    application.add_handler(
+        CommandHandler("invite_permanent", invite_permanent_command)
     )
     application.add_handler(CommandHandler("revoke", revoke_command))
     application.add_handler(CommandHandler("status", status_command))
@@ -393,7 +400,8 @@ async def start_command(
             await _reply(
                 update,
                 "Вы владелец Tendura. /invite — одноразовое приглашение, "
-                "/invite_shared — общая ссылка, /status — статусы.",
+                "/invite_shared — общая ссылка на 24 часа, "
+                "/invite_permanent — бессрочная общая ссылка, /status — статусы.",
             )
         return
     store: ProfileStore = context.application.bot_data["profile_store"]
@@ -1107,6 +1115,7 @@ async def _create_invitation(
     context: ContextTypes.DEFAULT_TYPE,
     *,
     kind: str,
+    permanent: bool = False,
 ) -> None:
     owner = await _require_owner(update, context)
     if owner is None:
@@ -1121,9 +1130,10 @@ async def _create_invitation(
     invitation = store.create_invitation(
         token,
         created_at=now,
-        expires_at=now + INVITATION_TTL,
+        expires_at=math.inf if permanent else now + INVITATION_TTL,
         kind=kind,
     )
+    duration = "бессрочно" if permanent else "на 24 часа"
     link = f"https://t.me/{username}?start={token}"
     label = (
         "Общая ссылка для нескольких участников:"
@@ -1132,7 +1142,7 @@ async def _create_invitation(
     )
     await _reply(
         update,
-        f"Приглашение №{invitation.id} создано на 24 часа.\n"
+        f"Приглашение №{invitation.id} создано {duration}.\n"
         f"{label}\n{link}\n"
         f"Отозвать: /revoke {invitation.id}",
     )
@@ -1148,6 +1158,12 @@ async def invite_shared_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
     await _create_invitation(update, context, kind="shared")
+
+
+async def invite_permanent_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    await _create_invitation(update, context, kind="shared", permanent=True)
 
 
 async def revoke_command(
@@ -1194,15 +1210,15 @@ async def status_command(
     if invitations:
         lines.append("Приглашения:")
         for invitation in invitations:
-            expires = datetime.fromtimestamp(
-                invitation.expires_at, settings.timezone
-            ).strftime("%d.%m.%Y %H:%M")
+            expires = "бессрочно"
+            if invitation.expires_at != math.inf:
+                expires = datetime.fromtimestamp(
+                    invitation.expires_at, settings.timezone
+                ).strftime("до %d.%m.%Y %H:%M")
             status = _invitation_status(invitation, now)
             if invitation.kind == "shared":
                 status = f"{status}, участников: {invitation.claimed_count}"
-            lines.append(
-                f"№{invitation.id} — {status}, до {expires}"
-            )
+            lines.append(f"№{invitation.id} — {status}, {expires}")
     else:
         lines.append("Приглашений нет.")
     profiles = store.list_profiles()
