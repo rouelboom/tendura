@@ -299,11 +299,15 @@ class CallbackLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 "coros_callback": coros,
                 "te_callback": te,
             },
-            bot=SimpleNamespace(set_my_commands=set_commands),
+            bot=SimpleNamespace(
+                set_my_commands=set_commands, username="tendura_bot"
+            ),
         )
         await _set_commands(application)
         coros.start.assert_awaited_once()
         te.start.assert_awaited_once()
+        self.assertEqual("tg://resolve?domain=tendura_bot", coros.return_url)
+        self.assertEqual("tg://resolve?domain=tendura_bot", te.return_url)
         commands = set_commands.await_args.args[0]
         self.assertEqual(
             [item.command for item in BOT_COMMANDS],
@@ -325,12 +329,32 @@ class CallbackLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 "settings": SimpleNamespace(te_oauth=None),
                 "coros_callback": coros,
             },
-            bot=SimpleNamespace(set_my_commands=set_commands),
+            bot=SimpleNamespace(
+                set_my_commands=set_commands, username="tendura_bot"
+            ),
         )
         await _set_commands(application)
         coros.start.assert_awaited_once()
+        self.assertEqual("tg://resolve?domain=tendura_bot", coros.return_url)
         commands = set_commands.await_args.args[0]
         self.assertEqual(
             [item.command for item in BOT_COMMANDS],
             [item.command for item in commands],
         )
+
+    async def test_resolves_bot_username_for_callback_return_url(self) -> None:
+        coros = SimpleNamespace(start=AsyncMock(), close=AsyncMock())
+        application = SimpleNamespace(
+            bot_data={
+                "settings": SimpleNamespace(te_oauth=None),
+                "coros_callback": coros,
+            },
+            bot=SimpleNamespace(
+                set_my_commands=AsyncMock(),
+                get_me=AsyncMock(
+                    return_value=SimpleNamespace(username="tendura_bot")
+                ),
+            ),
+        )
+        await _set_commands(application)
+        self.assertEqual("tg://resolve?domain=tendura_bot", coros.return_url)

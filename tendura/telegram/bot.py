@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -210,6 +211,12 @@ async def _set_commands(application: Application) -> None:
         server = application.bot_data.get(key)
         if server:
             await server.start()
+    return_url = await _telegram_return_url(application)
+    if return_url:
+        for key in ("coros_callback", "te_callback"):
+            server = application.bot_data.get(key)
+            if server:
+                server.return_url = return_url
     settings = application.bot_data.get("settings")
     if settings is not None and getattr(settings, "te_oauth", None) is not None:
         owner = getattr(settings, "allowed_telegram_id", None)
@@ -225,6 +232,23 @@ async def _set_commands(application: Application) -> None:
             )
         return
     await application.bot.set_my_commands(BOT_COMMANDS)
+
+
+async def _telegram_return_url(application: Application) -> str | None:
+    bot = getattr(application, "bot", None)
+    username = getattr(bot, "username", None)
+    if not username:
+        get_me = getattr(bot, "get_me", None)
+        if get_me is None:
+            return None
+        try:
+            me = await get_me()
+        except TelegramError:
+            return None
+        username = getattr(me, "username", None)
+    if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,64}", username):
+        return None
+    return f"tg://resolve?domain={username}"
 
 
 async def _shutdown_callback(application: Application) -> None:

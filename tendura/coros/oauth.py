@@ -170,10 +170,12 @@ class CallbackServer:
         port: int,
         *,
         result_message: str | None = None,
+        return_url: str | None = None,
     ):
         self.oauth = oauth
         self.port = port
         self.path = urlsplit(oauth.redirect_uri).path
+        self.return_url = return_url
         self.result_message = (
             result_message
             if result_message is not None
@@ -253,7 +255,9 @@ class CallbackServer:
         try:
             # Ни результат обмена, ни параметры запроса не отражаются в ответе.
             headers = b"Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n"
-            if result_page:
+            if self.return_url:
+                writer.write(b"HTTP/1.1 303 See Other\r\n" + headers + b"Location: " + self.return_url.encode("ascii") + b"\r\nContent-Length: 0\r\n\r\n")
+            elif result_page:
                 body = self.result_message.encode()
                 writer.write(b"HTTP/1.1 200 OK\r\n" + headers + b"Content-Type: text/plain; charset=utf-8\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
             else:

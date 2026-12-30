@@ -274,6 +274,7 @@ class OAuthAcceptanceTest(unittest.IsolatedAsyncioTestCase):
         oauth._clock = lambda: self.now
         server = app.bot_data["te_callback"]
         server.port = 0
+        server.return_url = "tg://resolve?domain=tendura_bot"
         await server.start()
         self.servers.append(server)
         return app, server
@@ -431,12 +432,13 @@ class OAuthAcceptanceTest(unittest.IsolatedAsyncioTestCase):
             port, f"{CALLBACK_PATH}?state={state}&code={code}"
         )
         self.assertIn(b"303 See Other", callback)
-        self.assertIn(b"Location: /te/callback/result", callback)
+        self.assertIn(b"Location: tg://resolve?domain=tendura_bot\r\n", callback)
         self.assertNotIn(state.encode(), callback)
         self.assertNotIn(code.encode(), callback)
         result = await self._http_get(port, f"{CALLBACK_PATH}/result")
-        self.assertIn(b"200 OK", result)
-        self.assertIn("подтвердите привязку".encode(), result)
+        self.assertIn(b"303 See Other", result)
+        self.assertIn(b"Location: tg://resolve?domain=tendura_bot\r\n", result)
+        self.assertNotIn("подтвердите привязку".encode(), result)
         self.assertNotIn(state.encode(), result)
         self.assertNotIn(code.encode(), result)
 

@@ -992,9 +992,9 @@ class TeOAuthTestCase(unittest.IsolatedAsyncioTestCase):
         connection = self.store.load_connection(self.profile.id, PROVIDER)
         self.assertEqual("access-1", connection.access_token)
 
-    async def test_callback_server_loopback_and_result_page(self) -> None:
+    async def test_callback_server_loopback_and_telegram_redirect(self) -> None:
         _, query, state = await self.begin()
-        server = CallbackServer(self.oauth, 0)
+        server = CallbackServer(self.oauth, 0, return_url="tg://resolve?domain=tendura_bot")
         await server.start()
         self.addAsyncCleanup(server.close)
         port = server.server.sockets[0].getsockname()[1]
@@ -1014,6 +1014,7 @@ class TeOAuthTestCase(unittest.IsolatedAsyncioTestCase):
         writer.close()
         await writer.wait_closed()
         self.assertIn(b"303 See Other", response)
+        self.assertIn(b"Location: tg://resolve?domain=tendura_bot\r\n", response)
         self.assertIn(b"Cache-Control: no-store", response)
         self.assertNotIn(b"server-code", response)
         self.assertNotIn(state.encode(), response)
@@ -1027,10 +1028,11 @@ class TeOAuthTestCase(unittest.IsolatedAsyncioTestCase):
         page = await asyncio.wait_for(reader.read(), 2)
         writer.close()
         await writer.wait_closed()
-        self.assertIn(b"200 OK", page)
+        self.assertIn(b"303 See Other", page)
+        self.assertIn(b"Location: tg://resolve?domain=tendura_bot\r\n", page)
         page_text = page.decode("utf-8", errors="replace")
-        self.assertIn("подтвердите привязку", page_text)
-        self.assertNotIn("coros_status", page_text)
+        self.assertNotIn("подтвердите привязку", page_text)
+        self.assertNotIn("Обработка завершена", page_text)
         self.assertNotIn("access-1", page_text)
         self.assertNotIn("refresh-1", page_text)
         token = await self.oauth.pending_confirmation(

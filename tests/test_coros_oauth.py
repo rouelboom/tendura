@@ -204,7 +204,7 @@ class OAuthLifecycleTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_success_and_replay_on_real_callback_connections(self):
         data = await self.start()
-        server = CallbackServer(self.oauth, 0)
+        server = CallbackServer(self.oauth, 0, return_url='tg://resolve?domain=tendura_bot')
         await server.start()
         self.addAsyncCleanup(server.close)
         target = f'/callback?state={data["state"]}&code=synthetic-code'
@@ -212,12 +212,15 @@ class OAuthLifecycleTest(unittest.IsolatedAsyncioTestCase):
             reader, _ = await self.open_callback(server, target)
             response = await asyncio.wait_for(reader.read(), 2)
             self.assertIn(b'303 See Other', response)
+            self.assertIn(b'Location: tg://resolve?domain=tendura_bot\r\n', response)
             self.assertNotIn(b'synthetic-code', response)
             self.assertNotIn(data['state'].encode(), response)
         reader, _ = await self.open_callback(server, '/callback/result')
         response = await asyncio.wait_for(reader.read(), 2)
-        self.assertIn(b'200 OK', response)
+        self.assertIn(b'303 See Other', response)
+        self.assertIn(b'Location: tg://resolve?domain=tendura_bot\r\n', response)
         self.assertNotIn(b'new-secret', response)
+        self.assertNotIn('Обработка завершена'.encode(), response)
         self.assertEqual('new-secret', self.read()['access_token'])
         self.http.post.assert_awaited_once()
         await server.close()
