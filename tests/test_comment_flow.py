@@ -18,6 +18,8 @@ from tendura.telegram.bot import (
     _prepare_comment,
     _receive_comment_text,
     _reminder_callback,
+    _summary_callback,
+    _feedback_callback,
 )
 from tendura.training_endurance.client import TrainingEnduranceError
 
@@ -125,7 +127,16 @@ class CommentFlowTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(title, summary["text"])
         self.assertEqual(_daily_summary([self.morning, done], self.today),
                          _daily_summary([self.morning], self.today))
-        options = buttons(summary["reply_markup"])
+        self.assertEqual(list(buttons(summary["reply_markup"])), [
+            "📝 Отчёт · 20.07 <Бег>", "💪 Самочувствие · 14.07 Вечерняя сила",
+        ])
+
+    async def test_old_summary_buttons_still_work(self) -> None:
+        first = replace(self.morning, date=self.today - timedelta(days=1), feeling_score=55)
+        last = replace(self.evening, date=self.today - timedelta(days=7), post_activity_comment="ок")
+        done = replace(first, post_activity_comment="ок")
+        options = {"Написать отчёт": "remind:comment:2026-07-20",
+                   "Оценить самочувствие": "remind:feedback:2026-07-20"}
         self.training.workouts.return_value = [first, last, self.morning]
         for label, key, expected in (
             ("Написать отчёт", "comment_draft", first),
@@ -147,7 +158,54 @@ class CommentFlowTest(unittest.IsolatedAsyncioTestCase):
         item = replace(self.morning, date=self.today - timedelta(days=1), post_activity_comment=" ")
         self.assertIn("отчёт и самочувствие", _daily_summary([item], self.today)["text"])
         summary = _daily_summary([replace(item, feeling_score=5)], self.today)
-        self.assertEqual(list(buttons(summary["reply_markup"])), ["Написать отчёт"])
+        self.assertEqual(list(buttons(summary["reply_markup"])), ["📝 Отчёт · 20.07 Утренний кросс"])
+
+    async def test_summary_pages_and_direct_save(self) -> None:
+        items = [
+            replace(self.morning, id=str(n) * 80, title=f"Бег {n}",
+                    date=self.today - timedelta(days=n))
+            for n in (3, 2, 1)
+        ]
+        self.message.edit_text = AsyncMock()
+        self.training.calendar_entries.return_value = items
+        options = buttons(_daily_summary(items, self.today)["reply_markup"])
+        self.assertEqual(len(options), 5)
+        self.assertTrue(all(len(data.encode()) <= 64 for data in options.values()))
+        self.assertEqual(next(iter(options)), "📝 Отчёт · 20.07 Бег 1")
+        query = SimpleNamespace(data=options["Показать остальные"], answer=AsyncMock())
+        await _summary_callback(self.update(query), self.context)
+        self.message.reply_text.assert_not_awaited()
+        remaining = buttons(self.message.edit_text.await_args.kwargs["reply_markup"])
+        self.assertEqual(list(remaining), [
+            "📝 Отчёт · 18.07 Бег 3", "💪 Самочувствие · 18.07 Бег 3", "К первым",
+        ])
+        query.data = remaining["📝 Отчёт · 18.07 Бег 3"]
+        await _summary_callback(self.update(query), self.context)
+        self.assertIn("Бег 3", self.last_reply()[0])
+        self.message.text = "Отлично"
+        await _receive_comment_text(self.update(), self.context)
+        saved = replace(items[0], post_activity_comment="Отлично")
+        self.training.calendar_entries.return_value = [saved, *items[1:]]
+        await self.command(_confirm_comment)
+        self.training.update_comment.assert_awaited_once_with(items[0], "Отлично")
+        updated = buttons(self.message.edit_text.await_args.kwargs["reply_markup"])
+        self.assertEqual(len(updated), 5)
+        self.assertNotIn("📝 Отчёт · 18.07 Бег 3", updated)
+        await _summary_callback(self.update(query), self.context)
+        self.assertNotIn("comment_draft", self.context.user_data)
+        query.data = updated["💪 Самочувствие · 18.07 Бег 3"]
+        await _summary_callback(self.update(query), self.context)
+        draft = self.context.user_data["feedback_draft"]
+        self.assertEqual(draft.workout, saved)
+        self.training.calendar_entries.return_value = [replace(saved, feeling_score=65)]
+        for action in ("feeling:7", "exertion:5", "confirm"):
+            query.data = f"feedback:{draft.token}:{action}"
+            query.edit_message_text = AsyncMock()
+            await _feedback_callback(self.update(query), self.context)
+        self.training.update_feedback.assert_awaited_once_with(
+            saved, feeling_score=65, exertion_score=5
+        )
+        self.assertNotIn("reply_markup", self.message.edit_text.await_args.kwargs)
 
     async def test_manual_comment_is_saved_only_to_selected_workout(self) -> None:
         await self.command(_prepare_comment, "Ручной", "отчёт")

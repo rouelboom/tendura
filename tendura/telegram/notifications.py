@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import hashlib
 import logging
 import os
 import time
@@ -77,37 +78,53 @@ def missing_response(workout: Workout, action: str) -> bool:
     return workout.feeling_score is None
 
 
-def _daily_summary(entries: list[CalendarEntry], day: date) -> dict:
+def workout_key(item: Workout) -> str:
+    # Telegram ограничивает callback_data 64 байтами, а длина ID не фиксирована.
+    return hashlib.sha256(f"{item.user_id}:{item.date}:{item.id}".encode()).hexdigest()[:24]
+
+
+def _daily_summary(entries: list[CalendarEntry], day: date, offset: int = 0) -> dict:
     text = format_workouts([item for item in entries if item.date == day])
     labels = {"comment": "отчёт", "feedback": "самочувствие"}
-    actions = set()
+    actions = []
+    captions = {"comment": "📝 Отчёт", "feedback": "💪 Самочувствие"}
     lines = []
     for item in sorted(entries, key=lambda entry: entry.date, reverse=True):
         if not isinstance(item, Workout) or not day - timedelta(days=7) <= item.date < day:
             continue
         missing = [key for key in labels if missing_response(item, key)]
         if missing:
-            actions.update(missing)
+            for key in missing:
+                actions.append(InlineKeyboardButton(
+                    f"{captions[key]} · {item.date:%d.%m} {item.title}",
+                    callback_data=f"summary:{day}:{key}:{workout_key(item)}",
+                ))
             fields = " и ".join(labels[key] for key in missing)
             lines.append(f"{item.date:%d.%m} · {escape(item.title)} — {fields}")
     if not lines:
         return {"text": text}
-    end = day - timedelta(days=1)
-    buttons = [
-        InlineKeyboardButton(label, callback_data=f"remind:{key}:{end.isoformat()}")
-        for key, label in (("comment", "Написать отчёт"), ("feedback", "Оценить самочувствие"))
-        if key in actions
-    ]
+    if len(actions) <= 5:
+        buttons = actions
+    else:
+        if offset >= len(actions):
+            offset = 0
+        buttons = actions[offset:offset + 4]
+        more = offset + 4 < len(actions)
+        buttons.append(InlineKeyboardButton(
+            "Показать остальные" if more else "К первым",
+            callback_data=f"summary:{day}:page:{offset + 4 if more else 0}",
+        ))
+    markup = InlineKeyboardMarkup([[button] for button in buttons])
     heading = "\n\n<b>Осталось добавить</b>"
     if len(text) + len(heading) + 32 > 4096:
-        return {"text": text, "reply_markup": InlineKeyboardMarkup([buttons])}
+        return {"text": text, "reply_markup": markup}
     text += heading
     for index, line in enumerate(lines):
         if len(text) + len(line) + 32 > 4096:
             text += f"\nЕщё тренировок: {len(lines) - index}"
             break
         text += "\n" + line
-    return {"text": text, "reply_markup": InlineKeyboardMarkup([buttons])}
+    return {"text": text, "reply_markup": markup}
 
 
 async def _send_daily_notification(context: ContextTypes.DEFAULT_TYPE) -> None:

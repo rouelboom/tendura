@@ -18,6 +18,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
+    Message,
     Update,
 )
 from telegram.constants import ParseMode
@@ -68,7 +69,9 @@ from tendura.telegram.accounts import (
     setup_accounts,
 )
 from tendura.telegram.formatting import format_workouts
-from tendura.telegram.notifications import missing_response, schedule_daily_notifications
+from tendura.telegram.notifications import (
+    _daily_summary, _summary_dates, missing_response, schedule_daily_notifications, workout_key,
+)
 from tendura.telegram.polling import PollingRequest
 from tendura.training_endurance.client import TrainingEnduranceClient, TrainingEnduranceError
 from tendura.training_endurance.oauth import (
@@ -114,6 +117,7 @@ class FeedbackDraft:
     profile_id: int | None = None
     connection_version: int | None = None
     athlete_id: str | None = None
+    summary: tuple[Message, date] | None = None
 
 
 @dataclass
@@ -130,6 +134,7 @@ class CommentDraft:
     profile_id: int | None = None
     connection_version: int | None = None
     athlete_id: str | None = None
+    summary: tuple[Message, date] | None = None
 
 
 def build_application(settings: Settings) -> Application:
@@ -181,6 +186,10 @@ def build_application(settings: Settings) -> Application:
     application.add_handler(CommandHandler(("today", "t"), _today))
     application.add_handler(CommandHandler(("tomorrow", "tm"), _tomorrow))
     application.add_handler(CommandHandler(("week", "w"), _week))
+    application.add_handler(CallbackQueryHandler(
+        _summary_callback,
+        pattern=r"^summary:\d{4}-\d{2}-\d{2}:(?:page:\d+|(?:comment|feedback):[a-f0-9]{24})$",
+    ))
     application.add_handler(CallbackQueryHandler(
         _reminder_callback, pattern=r"^remind:(comment|feedback):\d{4}-\d{2}-\d{2}$"
     ))
@@ -586,6 +595,74 @@ async def _week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _send_period(update, context, [today + timedelta(days=offset) for offset in range(7)])
 
 
+async def _summary_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    if not await _allowed(update, context):
+        return
+    _, value, action, key = query.data.split(":")
+    try:
+        day = date.fromisoformat(value)
+        dates = _summary_dates(day)
+    except (ValueError, OverflowError):
+        return
+    message = update.effective_message
+    settings = context.application.bot_data["settings"]
+    identity = {}
+    if _oauth_enabled(settings):
+        profile = _active_profile(context, update.effective_user.id)
+        if profile is None:
+            return
+        access = await _oauth_access_for(message, context, profile.id)
+        if access is None:
+            return
+        client = TrainingEnduranceClient(bearer_token=access.access_token)
+        user_id = access.external_id
+        identity = dict(profile_id=profile.id, connection_version=access.version, athlete_id=user_id)
+        timezone = ZoneInfo(profile.timezone)
+    else:
+        client = context.application.bot_data["training_client"]
+        user_id = settings.training_endurance_user_id or ""
+        timezone = settings.timezone
+    if day > datetime.now(timezone).date():
+        return
+    try:
+        entries = await client.calendar_entries(user_id=user_id, dates=dates)
+    except TrainingEnduranceError:
+        await message.reply_text("Не удалось загрузить тренировки. Нажмите кнопку в сводке ещё раз.")
+        return
+    workout = next((
+        item for item in entries if isinstance(item, Workout) and item.user_id == user_id
+        and item.date in dates[:-1] and workout_key(item) == key
+    ), None)
+    if action == "page" or workout is None or not missing_response(workout, action):
+        offset = int(key) if action == "page" else 0
+        await message.edit_text(**_daily_summary(entries, day, offset), parse_mode=ParseMode.HTML)
+        return
+    if action == "comment":
+        draft = _start_comment_draft(context, None, **identity)
+    else:
+        draft = FeedbackDraft(secrets.token_hex(4), **identity)
+        context.user_data["feedback_draft"] = draft
+    draft.summary = (message, day)
+    draft.candidates = {workout.id: workout}
+    await _select_workout(message, context, draft, workout)
+
+
+async def _refresh_summary(client, draft: CommentDraft | FeedbackDraft) -> None:
+    if draft.summary is None or draft.workout is None:
+        return
+    message, day = draft.summary
+    try:
+        entries = await client.calendar_entries(
+            user_id=draft.workout.user_id, dates=_summary_dates(day)
+        )
+        await message.edit_text(**_daily_summary(entries, day), parse_mode=ParseMode.HTML)
+    except (TrainingEnduranceError, TelegramError):
+        # Ответ уже сохранён. Ошибка редактирования не должна привести к повторной записи.
+        return
+
+
 async def _reminder_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
@@ -788,6 +865,7 @@ async def _save_feedback(query, context, draft: FeedbackDraft) -> None:
             return
     if context.user_data.get("feedback_draft") is draft:
         context.user_data.pop("feedback_draft")
+    await _refresh_summary(client, draft)
     await query.edit_message_text(
         "Самочувствие и нагрузка сохранены в Training Endurance."
     )
@@ -1413,6 +1491,7 @@ async def _save_comment(context: ContextTypes.DEFAULT_TYPE, draft: CommentDraft)
             return "Не удалось сохранить отчёт. Проверьте сессию и повторите отправку или отмените."
     if context.user_data.get("comment_draft") is draft:
         context.user_data.pop("comment_draft")
+    await _refresh_summary(client, draft)
     return "Отчёт спортсмена сохранён."
 
 
