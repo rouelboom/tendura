@@ -1,0 +1,13 @@
+[Unit]
+Description=Tendura local voice reports
+
+[Socket]
+ListenStream=/run/tendura-asr.sock
+SocketUser=tendura
+SocketMode=0600
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

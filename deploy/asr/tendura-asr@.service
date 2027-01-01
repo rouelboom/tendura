@@ -1,0 +1,16 @@
+[Unit]
+Description=Tendura Vosk worker
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/tendura-asr
+ExecStart=/opt/tendura-asr/env/bin/python -B worker.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+PrivateNetwork=yes
+ProtectHome=yes
+MemoryMax=250M
+CPUQuota=75%
+Nice=15
+RuntimeMaxSec=45

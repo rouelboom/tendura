@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import secrets
 from collections.abc import Mapping
@@ -32,6 +33,7 @@ from telegram.ext import (
     filters,
 )
 
+from tendura.telegram.voice import ASR_SOCKET, transcribe
 from tendura.application.workouts import (
     GetWorkouts,
     WorkoutPeriod,
@@ -129,6 +131,7 @@ class CommentDraft:
     workout: Workout | None = None
     stage: Literal["select", "coros", "text", "preview", "saving"] = "select"
     from_coros: bool = False
+    voice_pending: bool = False
     coros_choices: dict[str, CorosActivity] = field(default_factory=dict)
     preview_version: int = 0
     profile_id: int | None = None
@@ -212,7 +215,7 @@ def build_application(settings: Settings) -> Application:
         CallbackQueryHandler(_comment_callback, pattern=r"^comment:")
     )
     application.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, _receive_comment_text)
+        MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.VOICE, _receive_comment_text)
     )
     schedule_daily_notifications(application)
     return application
@@ -1269,7 +1272,7 @@ async def _select_comment_workout(
         await _send(
             target,
             f"Тренировка {workout.date:%d.%m.%Y} «{workout.title}». "
-            "Отправьте текст отчёта обычным сообщением.",
+            + _comment_prompt(target),
         )
         return
     await _show_comment_preview(target, context, draft)
@@ -1377,7 +1380,7 @@ async def _comment_callback(
         return
     if action == "edit" and draft.stage in ("preview", "text") and draft.workout:
         draft.stage = "text"
-        await query.edit_message_text("Отправьте новый текст отчёта обычным сообщением.")
+        await query.edit_message_text(_comment_prompt(query, new=True))
 
 
 def _draft_keyboard(
@@ -1518,7 +1521,45 @@ async def _edit_comment(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
     draft.stage = "text"
-    await message.reply_text("Отправьте новый текст отчёта обычным сообщением.")
+    await message.reply_text(_comment_prompt(message, new=True))
+
+
+def _comment_prompt(target, new: bool = False) -> str:
+    message = getattr(target, "message", target)
+    if getattr(message, "chat_id", 0) > 0 and ASR_SOCKET.is_socket():
+        return "Отправьте отчёт текстом или голосовым сообщением до 60 секунд."
+    return "Отправьте " + ("новый " if new else "") + "текст отчёта обычным сообщением."
+
+
+async def _voice_preview(update, context, draft: CommentDraft, version: int) -> None:
+    message = update.effective_message
+
+    async def current() -> bool:
+        return (
+            await _draft_is_current(update, context, draft)
+            and context.user_data.get("comment_draft") is draft
+            and draft.stage == "text"
+            and draft.preview_version == version
+        )
+
+    try:
+        # asyncio.Lock обслуживает ожидающие задачи в порядке поступления.
+        async with context.application.bot_data["voice_lock"]:
+            if not await current():
+                return
+            try:
+                text = await transcribe(message.voice)
+            except (OSError, ValueError, TelegramError):
+                text = None
+        if not await current():
+            return
+        if not text:
+            await message.reply_text("Не удалось распознать речь. Повторите запись или пришлите текст.")
+            return
+        draft.text = text
+        await _show_comment_preview(message, context, draft)
+    finally:
+        draft.voice_pending = False
 
 
 async def _receive_comment_text(
@@ -1530,12 +1571,37 @@ async def _receive_comment_text(
     if not await _allowed(update, context):
         return
     message = update.effective_message
-    if message is None or not message.text:
+    if message is None:
         return
     if not await _draft_is_current(update, context, draft):
         await message.reply_text(
             "Подготовленный отчёт устарел. Подготовьте отчёт заново."
         )
+        return
+    if getattr(message, "voice", None):
+        if not update.effective_user or message.chat_id != update.effective_user.id or not ASR_SOCKET.is_socket():
+            await message.reply_text("Отправьте текст отчёта обычным сообщением.")
+            return
+        voice = message.voice
+        duration = voice.duration
+        seconds = duration.total_seconds() if isinstance(duration, timedelta) else duration
+        if seconds > 60 or (voice.file_size or 0) > 2_000_000:
+            await message.reply_text("Пришлите запись до 60 секунд и до 2 МБ или текст.")
+            return
+        if draft.voice_pending:
+            await message.reply_text("Для этого отчёта уже обрабатывается запись.")
+            return
+        lock = context.application.bot_data.setdefault("voice_lock", asyncio.Lock())
+        await message.reply_text(
+            "Запись в очереди. Пришлю текст, когда он будет готов."
+            if lock.locked() else "Распознаю голосовой отчёт…"
+        )
+        draft.voice_pending = True
+        context.application.create_task(
+            _voice_preview(update, context, draft, draft.preview_version)
+        )
+        return
+    if not message.text:
         return
     draft.text = message.text
     await _show_comment_preview(message, context, draft)

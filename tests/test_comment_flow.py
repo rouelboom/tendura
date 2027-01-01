@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import unittest
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
@@ -110,6 +111,16 @@ class CommentFlowTest(unittest.IsolatedAsyncioTestCase):
         self.context.args = list(args)
         await handler(self.update(), self.context)
 
+    async def start_voice(self):
+        await self.command(_prepare_comment)
+        await self.press(buttons(self.last_reply()[1])["Сегодня · Утренний кросс"])
+        self.message.chat_id = 1
+        self.message.voice = SimpleNamespace(duration=10, file_size=50000)
+        self.context.application.create_task = asyncio.create_task
+        with patch("tendura.telegram.bot.ASR_SOCKET"):
+            await _receive_comment_text(self.update(), self.context)
+        await asyncio.sleep(0)
+
     async def test_summary_links_only_missing_responses_in_previous_week(self) -> None:
         yesterday = self.today - timedelta(days=1)
         first = replace(self.morning, date=yesterday, title="<Бег>", feeling_score=55)
@@ -206,6 +217,87 @@ class CommentFlowTest(unittest.IsolatedAsyncioTestCase):
             saved, feeling_score=65, exertion_score=5
         )
         self.assertNotIn("reply_markup", self.message.edit_text.await_args.kwargs)
+
+    async def test_voice_restricted_to_sender_private_chat(self) -> None:
+        await self.command(_prepare_comment)
+        with patch("tendura.telegram.bot.ASR_SOCKET"), patch(
+            "tendura.telegram.bot._allowed", return_value=True
+        ):
+            await self.press(buttons(self.last_reply()[1])["Сегодня · Утренний кросс"])
+            self.message.voice = AsyncMock()
+            for user, chat in [(1, -3), (2, 1)]:
+                update = self.update()
+                update.effective_user.id = user
+                self.message.chat_id = chat
+                await _receive_comment_text(update, self.context)
+                self.assertNotIn("голосовым", self.last_reply()[0])
+            self.message.voice.get_file.assert_not_awaited()
+
+    async def test_voice_queue_separates_users_and_skips_cancelled_drafts(self):
+        from copy import copy
+
+        await self.command(_prepare_comment)
+        await self.press(buttons(self.last_reply()[1])["Сегодня · Утренний кросс"])
+        tasks = []
+        app = self.context.application
+        app.create_task = lambda coro: tasks.append(asyncio.create_task(coro))
+        release = asyncio.Event()
+        started = []
+
+        async def recognize(voice):
+            started.append(voice.user)
+            await release.wait()
+            return f"Текст {voice.user}"
+
+        contexts = []
+        with patch("tendura.telegram.bot.ASR_SOCKET"), patch(
+            "tendura.telegram.bot._allowed", return_value=True
+        ), patch("tendura.telegram.bot.transcribe", side_effect=recognize):
+            for user in (1, 2, 3, 4):
+                update = self.update()
+                update.effective_user.id = user
+                update.effective_message = SimpleNamespace(
+                    chat_id=user, reply_text=AsyncMock(),
+                    voice=SimpleNamespace(user=user, duration=5, file_size=500),
+                )
+                draft = copy(self.context.user_data["comment_draft"])
+                ctx = SimpleNamespace(application=app, user_data={"comment_draft": draft})
+                contexts.append(ctx)
+                await _receive_comment_text(update, ctx)
+                await asyncio.sleep(0)
+            self.assertEqual(started, [1])
+            contexts[2].user_data.clear()
+            release.set()
+            await asyncio.gather(*tasks)
+        self.assertEqual(started, [1, 2, 4])
+        for user in started:
+            self.assertEqual(contexts[user-1].user_data["comment_draft"].text, f"Текст {user}")
+
+    async def test_voice_requires_confirmation(self) -> None:
+        with patch("tendura.telegram.bot.transcribe", return_value="Пульс 145"):
+            await self.start_voice()
+        self.assertIn("Пульс 145", self.last_reply()[0])
+        self.training.update_comment.assert_not_awaited()
+
+    async def test_failed_voice_allows_text(self) -> None:
+        with patch("tendura.telegram.bot.transcribe", side_effect=TimeoutError):
+            await self.start_voice()
+        self.assertIn("Повторите", self.last_reply()[0])
+        self.assertFalse(self.context.application.bot_data["voice_lock"].locked())
+        self.message.voice = None
+        self.message.text = "Лёгкий бег"
+        await _receive_comment_text(self.update(), self.context)
+        self.assertIn("Лёгкий бег", self.last_reply()[0])
+
+    async def test_cancel_during_voice_discards_result(self) -> None:
+        async def cancel(voice):
+            self.context.user_data.pop("comment_draft")
+            return "Пульс 145"
+
+        with patch("tendura.telegram.bot.transcribe", side_effect=cancel):
+            await self.start_voice()
+        self.assertNotIn("Пульс 145", self.last_reply()[0])
+        self.assertNotIn("comment_draft", self.context.user_data)
 
     async def test_manual_comment_is_saved_only_to_selected_workout(self) -> None:
         await self.command(_prepare_comment, "Ручной", "отчёт")
