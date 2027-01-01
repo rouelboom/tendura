@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from tendura.coros.client import CorosActivity
-from tendura.core.models import Workout
+from tendura.core.models import CalendarActivity, Workout
+from tendura.telegram.notifications import _daily_summary
 from tendura.telegram.bot import (
     _cancel_comment,
     _comment_callback,
@@ -15,6 +17,7 @@ from tendura.telegram.bot import (
     _edit_comment,
     _prepare_comment,
     _receive_comment_text,
+    _reminder_callback,
 )
 from tendura.training_endurance.client import TrainingEnduranceError
 
@@ -104,6 +107,47 @@ class CommentFlowTest(unittest.IsolatedAsyncioTestCase):
     async def command(self, handler, *args: str) -> None:
         self.context.args = list(args)
         await handler(self.update(), self.context)
+
+    async def test_summary_links_only_missing_responses_in_previous_week(self) -> None:
+        yesterday = self.today - timedelta(days=1)
+        first = replace(self.morning, date=yesterday, title="<Бег>", feeling_score=55)
+        last = replace(self.evening, date=self.today - timedelta(days=7), post_activity_comment="ок")
+        done = replace(first, title="Готово", post_activity_comment="ок")
+        entries = [
+            self.morning, first, last, done,
+            replace(first, date=self.today - timedelta(days=8), title="Старая"),
+            CalendarActivity("rest", yesterday, "user-1", "Отдых", "REST"),
+        ]
+        summary = _daily_summary(entries, self.today)
+        self.assertIn("20.07 · &lt;Бег&gt; — отчёт", summary["text"])
+        self.assertIn("14.07 · Вечерняя сила — самочувствие", summary["text"])
+        for title in ("Отдых", "Готово", "Старая"):
+            self.assertNotIn(title, summary["text"])
+        self.assertEqual(_daily_summary([self.morning, done], self.today),
+                         _daily_summary([self.morning], self.today))
+        options = buttons(summary["reply_markup"])
+        self.training.workouts.return_value = [first, last, self.morning]
+        for label, key, expected in (
+            ("Написать отчёт", "comment_draft", first),
+            ("Оценить самочувствие", "feedback_draft", last),
+        ):
+            query = SimpleNamespace(data=options[label], answer=AsyncMock())
+            await _reminder_callback(self.update(query), self.context)
+            self.assertEqual(self.context.user_data[key].workout, expected)
+            self.assertEqual(self.training.workouts.await_args.kwargs["dates"][0], last.date)
+        self.training.workouts.side_effect = TrainingEnduranceError("offline")
+        await _reminder_callback(self.update(query), self.context)
+        self.assertEqual(buttons(self.last_reply()[1])["Повторить"], query.data)
+        self.training.workouts.side_effect = None
+        self.training.workouts.return_value = [done]
+        await _reminder_callback(self.update(query), self.context)
+        self.assertIn("нечего заполнять", self.last_reply()[0])
+
+    def test_summary_missing_both_and_only_comment(self) -> None:
+        item = replace(self.morning, date=self.today - timedelta(days=1), post_activity_comment=" ")
+        self.assertIn("отчёт и самочувствие", _daily_summary([item], self.today)["text"])
+        summary = _daily_summary([replace(item, feeling_score=5)], self.today)
+        self.assertEqual(list(buttons(summary["reply_markup"])), ["Написать отчёт"])
 
     async def test_manual_comment_is_saved_only_to_selected_workout(self) -> None:
         await self.command(_prepare_comment, "Ручной", "отчёт")

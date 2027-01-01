@@ -68,7 +68,7 @@ from tendura.telegram.accounts import (
     setup_accounts,
 )
 from tendura.telegram.formatting import format_workouts
-from tendura.telegram.notifications import schedule_daily_notifications
+from tendura.telegram.notifications import missing_response, schedule_daily_notifications
 from tendura.telegram.polling import PollingRequest
 from tendura.training_endurance.client import TrainingEnduranceClient, TrainingEnduranceError
 from tendura.training_endurance.oauth import (
@@ -181,6 +181,9 @@ def build_application(settings: Settings) -> Application:
     application.add_handler(CommandHandler(("today", "t"), _today))
     application.add_handler(CommandHandler(("tomorrow", "tm"), _tomorrow))
     application.add_handler(CommandHandler(("week", "w"), _week))
+    application.add_handler(CallbackQueryHandler(
+        _reminder_callback, pattern=r"^remind:(comment|feedback):\d{4}-\d{2}-\d{2}$"
+    ))
     application.add_handler(CommandHandler(("feedback", "f"), _prepare_feedback))
     application.add_handler(
         CallbackQueryHandler(_feedback_callback, pattern=r"^feedback:")
@@ -583,8 +586,20 @@ async def _week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _send_period(update, context, [today + timedelta(days=offset) for offset in range(7)])
 
 
+async def _reminder_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    _, action, value = query.data.split(":")
+    try:
+        end = date.fromisoformat(value)
+    except ValueError:
+        return
+    prepare = _prepare_comment if action == "comment" else _prepare_feedback
+    await prepare(update, context, reminder_end=end)
+
+
 async def _prepare_feedback(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, reminder_end: date | None = None
 ) -> None:
     if not await _allowed(update, context):
         return
@@ -611,7 +626,8 @@ async def _prepare_feedback(
         context.user_data["feedback_draft"] = draft
         end = datetime.now(settings.timezone).date()
     await _offer_workouts(
-        update.effective_message, context, draft, _workout_window(end), auto_select=True
+        update.effective_message, context, draft, _workout_window(reminder_end or end),
+        auto_select=True, reminder_action="feedback" if reminder_end else None,
     )
 
 
@@ -988,12 +1004,14 @@ async def _load_coros_report(target, context, draft: CommentDraft, key: str) -> 
     await _show_comment_preview(target, context, draft)
 
 
-async def _prepare_comment(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _prepare_comment(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, reminder_end: date | None = None
+) -> None:
     if not await _allowed(update, context):
         return
     message = update.effective_message
     settings: Settings = context.application.bot_data["settings"]
-    text = " ".join(context.args or ()) or None
+    text = None if reminder_end else " ".join(context.args or ()) or None
     if _oauth_enabled(settings):
         profile = _active_profile(context, update.effective_user.id)
         if profile is None:
@@ -1013,7 +1031,8 @@ async def _prepare_comment(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         draft = _start_comment_draft(context, text)
         end = datetime.now(settings.timezone).date()
     await _offer_workouts(
-        message, context, draft, _workout_window(end), auto_select=True
+        message, context, draft, _workout_window(reminder_end or end),
+        auto_select=True, reminder_action="comment" if reminder_end else None,
     )
 
 
@@ -1050,6 +1069,7 @@ async def _offer_workouts(
     *,
     other_days: bool = False,
     auto_select: bool = False,
+    reminder_action: str | None = None,
 ) -> None:
     settings: Settings = context.application.bot_data["settings"]
     today = datetime.now(_draft_timezone(context, draft)).date()
@@ -1077,6 +1097,15 @@ async def _offer_workouts(
                 user_id=settings.training_endurance_user_id or "", dates=dates
             )
     except TrainingEnduranceError:
+        if reminder_action:
+            retry = InlineKeyboardButton(
+                "Повторить", callback_data=f"remind:{reminder_action}:{dates[-1].isoformat()}"
+            )
+            await _send(
+                target, "Не удалось получить тренировки Training Endurance.",
+                InlineKeyboardMarkup([[retry]]),
+            )
+            return
         await _send(
             target,
             "Не удалось получить тренировки Training Endurance. "
@@ -1098,6 +1127,14 @@ async def _offer_workouts(
             ),
         )
         return
+    if reminder_action:
+        workouts = [
+            item for item in workouts
+            if item.date in dates and item.date < today and missing_response(item, reminder_action)
+        ]
+        if not workouts:
+            await _send(target, "За этот период больше нечего заполнять.")
+            return
     candidates = sorted(
         (workout for workout in workouts if workout.date <= today),
         key=lambda workout: (

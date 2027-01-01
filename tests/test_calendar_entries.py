@@ -177,5 +177,5 @@ class CalendarDeliveryTest(unittest.IsolatedAsyncioTestCase):
 
             self.assertIn("Групповой бег в 19:00", context.bot.send_message.await_args.kwargs["text"])
             state.return_value.mark_sent.assert_called_once_with(event.date)
-        client.calendar_entries.assert_awaited_once_with(user_id="athlete", dates=[event.date])
+        client.calendar_entries.assert_awaited_once_with(user_id="athlete", dates=[date(2026, 10, n) for n in range(7, 15)])
         client.workouts.assert_not_awaited()

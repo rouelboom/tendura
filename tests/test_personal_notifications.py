@@ -6,7 +6,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing, contextmanager
-from datetime import date, datetime, time as dt_time, timezone
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -42,6 +42,11 @@ def fixed_time(instant: datetime):
             lambda tz=None: instant.astimezone(tz) if tz is not None else instant
         )
         yield
+
+
+def summary_dates(value: str) -> list[str]:
+    day = date.fromisoformat(value)
+    return [(day - timedelta(days=n)).isoformat() for n in range(7, -1, -1)]
 
 
 class PersonalScheduleTest(unittest.TestCase):
@@ -263,9 +268,9 @@ class PersonalNotificationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             {"athlete-1001", "athlete-1002", "athlete-1003"}, set(reads)
         )
-        self.assertEqual(["2026-07-22"], reads["athlete-1001"]["dates"])
-        self.assertEqual(["2026-07-23"], reads["athlete-1002"]["dates"])
-        self.assertEqual(["2026-07-22"], reads["athlete-1003"]["dates"])
+        self.assertEqual(summary_dates("2026-07-22"), reads["athlete-1001"]["dates"])
+        self.assertEqual(summary_dates("2026-07-23"), reads["athlete-1002"]["dates"])
+        self.assertEqual(summary_dates("2026-07-22"), reads["athlete-1003"]["dates"])
         self.assertEqual(
             "Bearer access-1001", reads["athlete-1001"]["authorization"]
         )
@@ -296,7 +301,7 @@ class PersonalNotificationsTest(unittest.IsolatedAsyncioTestCase):
         with fixed_time(same_day_late):
             await _send_personal_notifications(env.context)
         self.assertEqual(1, env.bot.send_message.await_count)
-        self.assertEqual(["2026-07-22"], self.reads[0]["dates"])
+        self.assertEqual(summary_dates("2026-07-22"), self.reads[0]["dates"])
 
         restarted = self._new_env("state")
         with fixed_time(same_day_late):
@@ -318,7 +323,7 @@ class PersonalNotificationsTest(unittest.IsolatedAsyncioTestCase):
         with fixed_time(next_day_due):
             await _send_personal_notifications(restarted.context)
         self.assertEqual(2, len(self.reads))
-        self.assertEqual(["2026-07-23"], self.reads[1]["dates"])
+        self.assertEqual(summary_dates("2026-07-23"), self.reads[1]["dates"])
         self.assertEqual(1, restarted.bot.send_message.await_count)
 
         restarted.store.update_profile_settings(
@@ -356,7 +361,7 @@ class PersonalNotificationsTest(unittest.IsolatedAsyncioTestCase):
         with fixed_time(datetime(2026, 3, 8, 7, 0, tzinfo=timezone.utc)):
             await _send_personal_notifications(env.context)
         self.assertEqual(1, len(self.reads))
-        self.assertEqual(["2026-03-08"], self.reads[0]["dates"])
+        self.assertEqual(summary_dates("2026-03-08"), self.reads[0]["dates"])
         with fixed_time(datetime(2026, 3, 8, 7, 1, tzinfo=timezone.utc)):
             await _send_personal_notifications(env.context)
         self.assertEqual(1, len(self.reads))
@@ -373,7 +378,7 @@ class PersonalNotificationsTest(unittest.IsolatedAsyncioTestCase):
         with fixed_time(datetime(2026, 11, 1, 6, 30, tzinfo=timezone.utc)):
             await _send_personal_notifications(env.context)
         self.assertEqual(2, len(self.reads))
-        self.assertEqual(["2026-11-01"], self.reads[1]["dates"])
+        self.assertEqual(summary_dates("2026-11-01"), self.reads[1]["dates"])
         self.assertEqual(2, env.bot.send_message.await_count)
         self.assertTrue(
             env.state.was_delivered(profile.id, DAILY_KIND, date(2026, 11, 1))
@@ -396,7 +401,7 @@ class PersonalNotificationsTest(unittest.IsolatedAsyncioTestCase):
         with fixed_time(datetime(2026, 7, 23, 11, 5, tzinfo=timezone.utc)):
             await _send_personal_notifications(env.context)
         self.assertEqual(2, len(self.reads))
-        self.assertEqual(["2026-07-23"], self.reads[1]["dates"])
+        self.assertEqual(summary_dates("2026-07-23"), self.reads[1]["dates"])
 
     async def test_changes_during_calendar_request_prevent_send(self) -> None:
         scenarios = (
@@ -621,7 +626,7 @@ class PersonalNotificationsTest(unittest.IsolatedAsyncioTestCase):
                 f"Bearer access-{profile.telegram_id}",
                 reads[athlete]["authorization"],
             )
-            self.assertEqual(["2026-07-22"], reads[athlete]["dates"])
+            self.assertEqual(summary_dates("2026-07-22"), reads[athlete]["dates"])
             message = sent[profile.telegram_id]
             self.assertIn(
                 f"Кросс {athlete} 2026-07-22", message["text"]

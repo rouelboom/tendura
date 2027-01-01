@@ -8,9 +8,11 @@ import logging
 import os
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from html import escape
 from zoneinfo import ZoneInfo
 
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 from telegram.ext import Application, ContextTypes
 
@@ -19,6 +21,7 @@ from tendura.coros.client import (
     CorosAuthorizationError, CorosClient, CorosError, CorosTemporaryError,
     CorosUncertainError,
 )
+from tendura.core.models import CalendarEntry, Workout
 from tendura.core.notification_state import NotificationState
 from tendura.telegram.formatting import format_workouts
 from tendura.training_endurance.client import TrainingEnduranceClient, TrainingEnduranceError
@@ -64,6 +67,49 @@ def schedule_daily_notifications(application: Application) -> None:
         )
 
 
+def _summary_dates(day: date) -> list[date]:
+    return [day - timedelta(days=n) for n in range(7, -1, -1)]
+
+
+def missing_response(workout: Workout, action: str) -> bool:
+    if action == "comment":
+        return not (workout.post_activity_comment or "").strip()
+    return workout.feeling_score is None
+
+
+def _daily_summary(entries: list[CalendarEntry], day: date) -> dict:
+    text = format_workouts([item for item in entries if item.date == day])
+    labels = {"comment": "отчёт", "feedback": "самочувствие"}
+    actions = set()
+    lines = []
+    for item in sorted(entries, key=lambda entry: entry.date, reverse=True):
+        if not isinstance(item, Workout) or not day - timedelta(days=7) <= item.date < day:
+            continue
+        missing = [key for key in labels if missing_response(item, key)]
+        if missing:
+            actions.update(missing)
+            fields = " и ".join(labels[key] for key in missing)
+            lines.append(f"{item.date:%d.%m} · {escape(item.title)} — {fields}")
+    if not lines:
+        return {"text": text}
+    end = day - timedelta(days=1)
+    buttons = [
+        InlineKeyboardButton(label, callback_data=f"remind:{key}:{end.isoformat()}")
+        for key, label in (("comment", "Написать отчёт"), ("feedback", "Оценить самочувствие"))
+        if key in actions
+    ]
+    heading = "\n\n<b>Осталось добавить</b>"
+    if len(text) + len(heading) + 32 > 4096:
+        return {"text": text, "reply_markup": InlineKeyboardMarkup([buttons])}
+    text += heading
+    for index, line in enumerate(lines):
+        if len(text) + len(line) + 32 > 4096:
+            text += f"\nЕщё тренировок: {len(lines) - index}"
+            break
+        text += "\n" + line
+    return {"text": text, "reply_markup": InlineKeyboardMarkup([buttons])}
+
+
 async def _send_daily_notification(context: ContextTypes.DEFAULT_TYPE) -> None:
     settings: Settings = context.application.bot_data["settings"]
     now = datetime.now(settings.timezone)
@@ -73,13 +119,13 @@ async def _send_daily_notification(context: ContextTypes.DEFAULT_TYPE) -> None:
     client: TrainingEnduranceClient = context.application.bot_data["training_client"]
     try:
         workouts = await client.calendar_entries(
-            user_id=settings.training_endurance_user_id or "", dates=[now.date()]
+            user_id=settings.training_endurance_user_id or "", dates=_summary_dates(now.date())
         )
     except TrainingEnduranceError:
         return
     await context.bot.send_message(
         chat_id=settings.allowed_telegram_id,
-        text=format_workouts(workouts),
+        **_daily_summary(workouts, now.date()),
         parse_mode=ParseMode.HTML,
     )
     state.mark_sent(now.date())
@@ -130,7 +176,7 @@ async def _deliver_personal_notification(
             return
         client = TrainingEnduranceClient(bearer_token=access.access_token)
         entries = await client.calendar_entries(
-            user_id=access.external_id, dates=[day]
+            user_id=access.external_id, dates=_summary_dates(day)
         )
         current = _current_delivery_target(
             store, state, profile, access, day
@@ -139,7 +185,7 @@ async def _deliver_personal_notification(
             return
         await context.bot.send_message(
             chat_id=current.telegram_id,
-            text=format_workouts(entries),
+            **_daily_summary(entries, day),
             parse_mode=ParseMode.HTML,
         )
         state.mark_delivered(profile.id, DAILY_KIND, day)
